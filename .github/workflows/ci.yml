@@ -1,0 +1,23 @@
+name: C++20 & CUDA Hygiene
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  verify-layout-and-python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check C++20 header syntax & benchmark script hygiene
+        run: |
+          g++ -std=c++20 -fsyntax-only -Wall -Wextra -Iinclude include/safetensors.hpp
+          python3 -m py_compile bench/run_cloud_bench.py
+          test -f CMakeLists.txt
+          test -f src/kernels.cu
+          test -f src/model.cu
+          test -f src/main.cpp
+          test -f tests/test_kernels.cu
+          echo "All repository hygiene checks passed!"
