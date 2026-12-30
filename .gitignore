@@ -1,0 +1,11 @@
+build/
+*.o
+*.a
+*.so
+*.bin
+*.logits.bin
+*.safetensors
+*.gguf
+__pycache__/
+.vscode/
+.DS_Store
