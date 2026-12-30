@@ -1,0 +1,61 @@
+{
+  "model_id": "cosmichackerx/qwen3-1.7b-codereason",
+  "prompt": "Write an O(1) space Fibonacci function in Python and explain its time complexity.",
+  "prompt_tokens": 25,
+  "max_new_tokens": 64,
+  "binary_size_kb": 322.8,
+  "gpu": "Tesla T4",
+  "sm": "sm_75",
+  "t4_peak_bw_gb_s": 320.0,
+  "pytorch_fp16": {
+    "load_ms": 8567.0,
+    "vram_used_mb": 3282.3,
+    "ttft_ms": 79.57,
+    "decode_ms": 3058.7,
+    "tok_per_s": 20.6
+  },
+  "flashqwen_custom_warp_gemv": {
+    "gpu": "Tesla T4",
+    "sm": "sm_75",
+    "backend": "custom_warp_gemv_fp16",
+    "load_ms": 1142.84,
+    "vram_used_mb": 3638.88,
+    "prompt_tokens": 25,
+    "ttft_ms": 374.079,
+    "decoded_tokens": 63,
+    "decode_ms": 1018.87,
+    "tok_per_s": 61.8331,
+    "effective_bw_gb_s": 212.762,
+    "logit_cosine_sim_vs_pytorch": 0.999994,
+    "top1_token_match": true,
+    "exact_greedy_prefix_tokens": 64,
+    "speedup_vs_pytorch": 3.0,
+    "t4_peak_bw_pct": 66.5
+  },
+  "flashqwen_cublas_fp16": {
+    "gpu": "Tesla T4",
+    "sm": "sm_75",
+    "backend": "cublas_fp16",
+    "load_ms": 1063.39,
+    "vram_used_mb": 3638.88,
+    "prompt_tokens": 25,
+    "ttft_ms": 533.185,
+    "decoded_tokens": 63,
+    "decode_ms": 1083.52,
+    "tok_per_s": 58.1436,
+    "effective_bw_gb_s": 200.066,
+    "logit_cosine_sim_vs_pytorch": 0.999995,
+    "top1_token_match": true,
+    "exact_greedy_prefix_tokens": 64,
+    "speedup_vs_pytorch": 2.82,
+    "t4_peak_bw_pct": 62.5
+  },
+  "kernel_parity_tests": {
+    "test_rmsnorm_max_abs_err": 0.00149,
+    "test_qk_norm_rope_max_abs_err": 0.000968,
+    "test_gemv_warp_max_abs_err": 0.000119,
+    "test_swiglu_max_abs_err": 0.003311,
+    "test_argmax_exact_match": true,
+    "ctest_runtime_s": 0.45
+  }
+}
