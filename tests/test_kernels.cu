@@ -11,9 +11,7 @@ using namespace flashqwen;
 
 static float max_abs_diff(const std::vector<half>& gpu_h, const std::vector<float>& ref) {
     float md = 0.0f;
-    for (size_t i = 0; i < ref.size(); ++i) {
-        md = std::fmax(md, std::fabs(__half2float(gpu_h[i]) - ref[i]));
-    }
+    for (size_t i = 0; i < ref.size(); ++i) md = std::fmax(md, std::fabs(__half2float(gpu_h[i]) - ref[i]));
     return md;
 }
 
@@ -31,7 +29,6 @@ static bool test_rmsnorm() {
     }
     float inv = 1.0f / std::sqrt(sum_sq / dim + eps);
     for (int i = 0; i < dim; ++i) ref[i] = __half2float(hxh[i]) * inv * __half2float(hwh[i]);
-
     half *dx, *dw, *dout;
     CUDA_CHECK(cudaMalloc(&dx, dim * sizeof(half)));
     CUDA_CHECK(cudaMalloc(&dw, dim * sizeof(half)));
@@ -42,9 +39,8 @@ static bool test_rmsnorm() {
     CUDA_CHECK(cudaDeviceSynchronize());
     CUDA_CHECK(cudaMemcpy(ho.data(), dout, dim * sizeof(half), cudaMemcpyDeviceToHost));
     cudaFree(dx); cudaFree(dw); cudaFree(dout);
-
     float err = max_abs_diff(ho, ref);
-    std::printf("[test_rmsnorm]       max_abs_err=%.6f -> %s\n", err, err < 1e-2f ? "PASS" : "FAIL");
+    std::printf("[test_rmsnorm]        max_abs_err=%.6f -> %s\n", err, err < 1e-2f ? "PASS" : "FAIL");
     return err < 1e-2f;
 }
 
@@ -57,15 +53,12 @@ static bool test_qk_rmsnorm_rope() {
     std::vector<float> ref(hx.size());
     for (auto& v : hx) v = __float2half_rn(dist(rng));
     for (auto& v : hw) v = __float2half_rn(0.8f + 0.2f * dist(rng));
-
     for (int t = 0; t < n_tokens; ++t) {
         int pos = start_pos + t;
         for (int h = 0; h < n_heads; ++h) {
             size_t base = (static_cast<size_t>(t) * n_heads + h) * head_dim;
             float ss = 0.0f;
-            for (int d = 0; d < head_dim; ++d) {
-                float x = __half2float(hx[base + d]); ss += x * x;
-            }
+            for (int d = 0; d < head_dim; ++d) { float x = __half2float(hx[base + d]); ss += x * x; }
             float inv = 1.0f / std::sqrt(ss / head_dim + eps);
             std::vector<float> norm(head_dim);
             for (int d = 0; d < head_dim; ++d) norm[d] = __half2float(hx[base + d]) * inv * __half2float(hw[d]);
@@ -73,12 +66,11 @@ static bool test_qk_rmsnorm_rope() {
             for (int d = 0; d < hd; ++d) {
                 float ang = pos / std::pow(theta, static_cast<float>(2 * d) / head_dim);
                 float cs = std::cos(ang), sn = std::sin(ang);
-                ref[base + d]      = norm[d] * cs - norm[d + hd] * sn;
+                ref[base + d] = norm[d] * cs - norm[d + hd] * sn;
                 ref[base + d + hd] = norm[d + hd] * cs + norm[d] * sn;
             }
         }
     }
-
     half *dx, *dw;
     CUDA_CHECK(cudaMalloc(&dx, hx.size() * sizeof(half)));
     CUDA_CHECK(cudaMalloc(&dw, hw.size() * sizeof(half)));
@@ -88,13 +80,12 @@ static bool test_qk_rmsnorm_rope() {
     CUDA_CHECK(cudaDeviceSynchronize());
     CUDA_CHECK(cudaMemcpy(ho.data(), dx, ho.size() * sizeof(half), cudaMemcpyDeviceToHost));
     cudaFree(dx); cudaFree(dw);
-
     float err = max_abs_diff(ho, ref);
-    std::printf("[test_qk_norm_rope]  max_abs_err=%.6f -> %s\n", err, err < 1e-2f ? "PASS" : "FAIL");
+    std::printf("[test_qk_norm_rope]   max_abs_err=%.6f -> %s\n", err, err < 1e-2f ? "PASS" : "FAIL");
     return err < 1e-2f;
 }
 
-static bool test_gemv_vec8() {
+static bool test_gemv_fp16() {
     const int out_dim = 512, in_dim = 2048;
     std::mt19937 rng(123);
     std::normal_distribution<float> dist(0.0f, 0.05f);
@@ -107,7 +98,6 @@ static bool test_gemv_vec8() {
         for (int k = 0; k < in_dim; ++k) acc += __half2float(hW[r * in_dim + k]) * __half2float(hx[k]);
         ref[r] = acc;
     }
-
     half *dW, *dx, *dy;
     CUDA_CHECK(cudaMalloc(&dW, hW.size() * sizeof(half)));
     CUDA_CHECK(cudaMalloc(&dx, hx.size() * sizeof(half)));
@@ -118,10 +108,61 @@ static bool test_gemv_vec8() {
     CUDA_CHECK(cudaDeviceSynchronize());
     CUDA_CHECK(cudaMemcpy(hy.data(), dy, hy.size() * sizeof(half), cudaMemcpyDeviceToHost));
     cudaFree(dW); cudaFree(dx); cudaFree(dy);
-
     float err = max_abs_diff(hy, ref);
-    std::printf("[test_gemv_vec8]     max_abs_err=%.6f -> %s\n", err, err < 1e-2f ? "PASS" : "FAIL");
+    std::printf("[test_gemv_half2]     max_abs_err=%.6f -> %s\n", err, err < 1e-2f ? "PASS" : "FAIL");
     return err < 1e-2f;
+}
+
+static bool test_w4a16_roundtrip_and_gemv() {
+    const int out_dim = 256, in_dim = 2048;
+    std::mt19937 rng(2026);
+    std::normal_distribution<float> dist(0.0f, 0.05f);
+    std::vector<half> hW(out_dim * in_dim), hW_dq(out_dim * in_dim), hx(in_dim), hy_q4(out_dim);
+    for (auto& v : hW) v = __float2half_rn(dist(rng));
+    for (auto& v : hx) v = __float2half_rn(dist(rng));
+
+    half *dW, *dW_dq, *dscales, *dx, *dy;
+    uint32_t* dq;
+    size_t n_words = static_cast<size_t>(out_dim) * (in_dim / 8);
+    size_t n_scales = static_cast<size_t>(out_dim) * (in_dim / W4A16_GROUP_SIZE);
+    CUDA_CHECK(cudaMalloc(&dW, hW.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&dW_dq, hW.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&dq, n_words * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&dscales, n_scales * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&dx, hx.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&dy, hy_q4.size() * sizeof(half)));
+
+    CUDA_CHECK(cudaMemcpy(dW, hW.data(), hW.size() * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(half), cudaMemcpyHostToDevice));
+
+    launch_quantize_fp16_to_w4a16(dW, dq, dscales, out_dim, in_dim);
+    launch_dequantize_w4a16_to_fp16(dq, dscales, dW_dq, out_dim, in_dim);
+    launch_gemv_w4a16(dq, dscales, dx, dy, out_dim, in_dim);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    CUDA_CHECK(cudaMemcpy(hW_dq.data(), dW_dq, hW.size() * sizeof(half), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(hy_q4.data(), dy, hy_q4.size() * sizeof(half), cudaMemcpyDeviceToHost));
+    cudaFree(dW); cudaFree(dW_dq); cudaFree(dq); cudaFree(dscales); cudaFree(dx); cudaFree(dy);
+
+    // 1) Check dequantized W4A16 weight cosine similarity vs FP16
+    double dot = 0, n1 = 0, n2 = 0;
+    for (size_t i = 0; i < hW.size(); ++i) {
+        double a = __half2float(hW[i]), b = __half2float(hW_dq[i]);
+        dot += a * b; n1 += a * a; n2 += b * b;
+    }
+    double w_cos = dot / (std::sqrt(n1) * std::sqrt(n2));
+    // 2) Check fused W4A16 GEMV matches exact CPU matvec on dequantized weights!
+    std::vector<float> ref_dq(out_dim, 0.0f);
+    for (int r = 0; r < out_dim; ++r) {
+        float acc = 0.0f;
+        for (int k = 0; k < in_dim; ++k) acc += __half2float(hW_dq[r * in_dim + k]) * __half2float(hx[k]);
+        ref_dq[r] = acc;
+    }
+    float gemv_err = max_abs_diff(hy_q4, ref_dq);
+    bool ok = (w_cos > 0.99) && (gemv_err < 1e-2f);
+    std::printf("[test_w4a16_qdq]     weight_cos=%.6f -> %s\n", w_cos, w_cos > 0.99 ? "PASS" : "FAIL");
+    std::printf("[test_gemv_w4a16]    max_abs_err=%.6f -> %s\n", gemv_err, gemv_err < 1e-2f ? "PASS" : "FAIL");
+    return ok;
 }
 
 static bool test_gqa_prefill() {
@@ -133,7 +174,6 @@ static bool test_gqa_prefill() {
     for (auto& v : hq) v = __float2half_rn(dist(rng));
     for (auto& v : hk) v = __float2half_rn(dist(rng));
     for (auto& v : hv) v = __float2half_rn(dist(rng));
-
     std::vector<float> ref(hq.size(), 0.0f);
     int gqa = n_q / n_kv;
     for (int t = 0; t < n_tokens; ++t) {
@@ -143,10 +183,8 @@ static bool test_gqa_prefill() {
             float m = -1e30f;
             for (int s = 0; s <= t; ++s) {
                 float dot = 0.0f;
-                for (int d = 0; d < hd; ++d)
-                    dot += __half2float(hq[(t * n_q + qh) * hd + d]) * scale * __half2float(hk[(s * n_kv + kvh) * hd + d]);
-                scores[s] = dot;
-                m = std::fmax(m, dot);
+                for (int d = 0; d < hd; ++d) dot += __half2float(hq[(t * n_q + qh) * hd + d]) * scale * __half2float(hk[(s * n_kv + kvh) * hd + d]);
+                scores[s] = dot; m = std::fmax(m, dot);
             }
             float l = 0.0f;
             for (int s = 0; s <= t; ++s) { scores[s] = std::exp(scores[s] - m); l += scores[s]; }
@@ -157,7 +195,6 @@ static bool test_gqa_prefill() {
             }
         }
     }
-
     half *dq, *dk, *dv, *dkc, *dvc, *dout;
     CUDA_CHECK(cudaMalloc(&dq, hq.size() * sizeof(half)));
     CUDA_CHECK(cudaMalloc(&dk, hk.size() * sizeof(half)));
@@ -172,9 +209,8 @@ static bool test_gqa_prefill() {
     CUDA_CHECK(cudaDeviceSynchronize());
     CUDA_CHECK(cudaMemcpy(ho.data(), dout, ho.size() * sizeof(half), cudaMemcpyDeviceToHost));
     cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dkc); cudaFree(dvc); cudaFree(dout);
-
     float err = max_abs_diff(ho, ref);
-    std::printf("[test_gqa_prefill]   max_abs_err=%.6f -> %s\n", err, err < 1e-2f ? "PASS" : "FAIL");
+    std::printf("[test_gqa_prefill]    max_abs_err=%.6f -> %s\n", err, err < 1e-2f ? "PASS" : "FAIL");
     return err < 1e-2f;
 }
 
@@ -209,11 +245,10 @@ static bool test_swiglu_and_argmax() {
     CUDA_CHECK(cudaMemcpy(ho.data(), dout, n * sizeof(half), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(&got_idx, d_idx, sizeof(int), cudaMemcpyDeviceToHost));
     cudaFree(dg); cudaFree(du); cudaFree(dout); cudaFree(d_idx);
-
     float err = max_abs_diff(ho, ref);
     bool ok = (err < 1e-2f) && (got_idx == exp_argmax);
-    std::printf("[test_swiglu]        max_abs_err=%.6f -> %s\n", err, err < 1e-2f ? "PASS" : "FAIL");
-    std::printf("[test_argmax]        got=%d exp=%d -> %s\n", got_idx, exp_argmax, got_idx == exp_argmax ? "PASS" : "FAIL");
+    std::printf("[test_swiglu]         max_abs_err=%.6f -> %s\n", err, err < 1e-2f ? "PASS" : "FAIL");
+    std::printf("[test_argmax]         got=%d exp=%d -> %s\n", got_idx, exp_argmax, got_idx == exp_argmax ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -221,7 +256,8 @@ int main() {
     bool all_ok = true;
     all_ok &= test_rmsnorm();
     all_ok &= test_qk_rmsnorm_rope();
-    all_ok &= test_gemv_vec8();
+    all_ok &= test_gemv_fp16();
+    all_ok &= test_w4a16_roundtrip_and_gemv();
     all_ok &= test_gqa_prefill();
     all_ok &= test_swiglu_and_argmax();
     std::printf("\nSummary: %s\n", all_ok ? "ALL KERNEL TESTS PASSED" : "SOME TESTS FAILED");
