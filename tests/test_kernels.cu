@@ -22,12 +22,11 @@ static bool test_rmsnorm() {
     const float eps = 1e-6f;
     std::mt19937 rng(42);
     std::normal_distribution<float> dist(0.0f, 1.0f);
-    std::vector<float> hx(dim), hw(dim), ref(dim);
+    std::vector<float> ref(dim);
     std::vector<half> hxh(dim), hwh(dim), ho(dim);
     float sum_sq = 0.0f;
     for (int i = 0; i < dim; ++i) {
-        hx[i] = dist(rng); hw[i] = 0.5f + 0.5f * dist(rng);
-        hxh[i] = __float2half_rn(hx[i]); hwh[i] = __float2half_rn(hw[i]);
+        hxh[i] = __float2half_rn(dist(rng)); hwh[i] = __float2half_rn(0.5f + 0.5f * dist(rng));
         sum_sq += __half2float(hxh[i]) * __half2float(hxh[i]);
     }
     float inv = 1.0f / std::sqrt(sum_sq / dim + eps);
@@ -50,32 +49,33 @@ static bool test_rmsnorm() {
 }
 
 static bool test_qk_rmsnorm_rope() {
-    const int n_heads = 4, head_dim = 128, pos = 7;
+    const int n_tokens = 3, n_heads = 4, head_dim = 128, start_pos = 5;
     const float eps = 1e-6f, theta = 1000000.0f;
     std::mt19937 rng(7);
     std::normal_distribution<float> dist(0.0f, 1.0f);
-    std::vector<half> hx(n_heads * head_dim), hw(head_dim), ho(n_heads * head_dim);
-    std::vector<float> ref(n_heads * head_dim);
+    std::vector<half> hx(n_tokens * n_heads * head_dim), hw(head_dim), ho(hx.size());
+    std::vector<float> ref(hx.size());
     for (auto& v : hx) v = __float2half_rn(dist(rng));
     for (auto& v : hw) v = __float2half_rn(0.8f + 0.2f * dist(rng));
 
-    for (int h = 0; h < n_heads; ++h) {
-        float ss = 0.0f;
-        for (int d = 0; d < head_dim; ++d) {
-            float x = __half2float(hx[h * head_dim + d]);
-            ss += x * x;
-        }
-        float inv = 1.0f / std::sqrt(ss / head_dim + eps);
-        std::vector<float> norm(head_dim);
-        for (int d = 0; d < head_dim; ++d) {
-            norm[d] = __half2float(hx[h * head_dim + d]) * inv * __half2float(hw[d]);
-        }
-        int hd = head_dim / 2;
-        for (int d = 0; d < hd; ++d) {
-            float ang = pos / std::pow(theta, static_cast<float>(2 * d) / head_dim);
-            float cs = std::cos(ang), sn = std::sin(ang);
-            ref[h * head_dim + d]      = norm[d] * cs - norm[d + hd] * sn;
-            ref[h * head_dim + d + hd] = norm[d + hd] * cs + norm[d] * sn;
+    for (int t = 0; t < n_tokens; ++t) {
+        int pos = start_pos + t;
+        for (int h = 0; h < n_heads; ++h) {
+            size_t base = (static_cast<size_t>(t) * n_heads + h) * head_dim;
+            float ss = 0.0f;
+            for (int d = 0; d < head_dim; ++d) {
+                float x = __half2float(hx[base + d]); ss += x * x;
+            }
+            float inv = 1.0f / std::sqrt(ss / head_dim + eps);
+            std::vector<float> norm(head_dim);
+            for (int d = 0; d < head_dim; ++d) norm[d] = __half2float(hx[base + d]) * inv * __half2float(hw[d]);
+            int hd = head_dim / 2;
+            for (int d = 0; d < hd; ++d) {
+                float ang = pos / std::pow(theta, static_cast<float>(2 * d) / head_dim);
+                float cs = std::cos(ang), sn = std::sin(ang);
+                ref[base + d]      = norm[d] * cs - norm[d + hd] * sn;
+                ref[base + d + hd] = norm[d + hd] * cs + norm[d] * sn;
+            }
         }
     }
 
@@ -84,7 +84,7 @@ static bool test_qk_rmsnorm_rope() {
     CUDA_CHECK(cudaMalloc(&dw, hw.size() * sizeof(half)));
     CUDA_CHECK(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(half), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(dw, hw.data(), hw.size() * sizeof(half), cudaMemcpyHostToDevice));
-    launch_qk_rmsnorm_rope_inplace(dx, dw, n_heads, head_dim, pos, eps, theta);
+    launch_qk_rmsnorm_rope_batched_inplace(dx, dw, n_tokens, n_heads, head_dim, start_pos, eps, theta);
     CUDA_CHECK(cudaDeviceSynchronize());
     CUDA_CHECK(cudaMemcpy(ho.data(), dx, ho.size() * sizeof(half), cudaMemcpyDeviceToHost));
     cudaFree(dx); cudaFree(dw);
@@ -94,7 +94,7 @@ static bool test_qk_rmsnorm_rope() {
     return err < 1e-2f;
 }
 
-static bool test_gemv_warp() {
+static bool test_gemv_vec8() {
     const int out_dim = 512, in_dim = 2048;
     std::mt19937 rng(123);
     std::normal_distribution<float> dist(0.0f, 0.05f);
@@ -120,7 +120,61 @@ static bool test_gemv_warp() {
     cudaFree(dW); cudaFree(dx); cudaFree(dy);
 
     float err = max_abs_diff(hy, ref);
-    std::printf("[test_gemv_warp]     max_abs_err=%.6f -> %s\n", err, err < 1e-2f ? "PASS" : "FAIL");
+    std::printf("[test_gemv_vec8]     max_abs_err=%.6f -> %s\n", err, err < 1e-2f ? "PASS" : "FAIL");
+    return err < 1e-2f;
+}
+
+static bool test_gqa_prefill() {
+    const int n_tokens = 4, n_q = 4, n_kv = 2, hd = 128;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    std::mt19937 rng(55);
+    std::normal_distribution<float> dist(0.0f, 0.25f);
+    std::vector<half> hq(n_tokens * n_q * hd), hk(n_tokens * n_kv * hd), hv(n_tokens * n_kv * hd), ho(hq.size());
+    for (auto& v : hq) v = __float2half_rn(dist(rng));
+    for (auto& v : hk) v = __float2half_rn(dist(rng));
+    for (auto& v : hv) v = __float2half_rn(dist(rng));
+
+    std::vector<float> ref(hq.size(), 0.0f);
+    int gqa = n_q / n_kv;
+    for (int t = 0; t < n_tokens; ++t) {
+        for (int qh = 0; qh < n_q; ++qh) {
+            int kvh = qh / gqa;
+            std::vector<float> scores(t + 1);
+            float m = -1e30f;
+            for (int s = 0; s <= t; ++s) {
+                float dot = 0.0f;
+                for (int d = 0; d < hd; ++d)
+                    dot += __half2float(hq[(t * n_q + qh) * hd + d]) * scale * __half2float(hk[(s * n_kv + kvh) * hd + d]);
+                scores[s] = dot;
+                m = std::fmax(m, dot);
+            }
+            float l = 0.0f;
+            for (int s = 0; s <= t; ++s) { scores[s] = std::exp(scores[s] - m); l += scores[s]; }
+            for (int d = 0; d < hd; ++d) {
+                float acc = 0.0f;
+                for (int s = 0; s <= t; ++s) acc += (scores[s] / l) * __half2float(hv[(s * n_kv + kvh) * hd + d]);
+                ref[(t * n_q + qh) * hd + d] = acc;
+            }
+        }
+    }
+
+    half *dq, *dk, *dv, *dkc, *dvc, *dout;
+    CUDA_CHECK(cudaMalloc(&dq, hq.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&dk, hk.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&dv, hv.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&dkc, 8 * n_kv * hd * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&dvc, 8 * n_kv * hd * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&dout, hq.size() * sizeof(half)));
+    CUDA_CHECK(cudaMemcpy(dq, hq.data(), hq.size() * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dk, hk.data(), hk.size() * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dv, hv.data(), hv.size() * sizeof(half), cudaMemcpyHostToDevice));
+    launch_gqa_prefill_attention(dq, dk, dv, dkc, dvc, dout, n_tokens, n_q, n_kv, hd, 0, scale);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaMemcpy(ho.data(), dout, ho.size() * sizeof(half), cudaMemcpyDeviceToHost));
+    cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dkc); cudaFree(dvc); cudaFree(dout);
+
+    float err = max_abs_diff(ho, ref);
+    std::printf("[test_gqa_prefill]   max_abs_err=%.6f -> %s\n", err, err < 1e-2f ? "PASS" : "FAIL");
     return err < 1e-2f;
 }
 
@@ -167,7 +221,8 @@ int main() {
     bool all_ok = true;
     all_ok &= test_rmsnorm();
     all_ok &= test_qk_rmsnorm_rope();
-    all_ok &= test_gemv_warp();
+    all_ok &= test_gemv_vec8();
+    all_ok &= test_gqa_prefill();
     all_ok &= test_swiglu_and_argmax();
     std::printf("\nSummary: %s\n", all_ok ? "ALL KERNEL TESTS PASSED" : "SOME TESTS FAILED");
     return all_ok ? 0 : 1;
