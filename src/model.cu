@@ -2,6 +2,7 @@
 #include "kernels.cuh"
 #include "safetensors.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -67,6 +68,39 @@ half* upload_as_fp16(const SafeTensorsFile& sf, const std::string& name, cudaStr
     return d_fp16;
 }
 
+struct WeightMat {
+    half* fp16 = nullptr;       // Present in FP16 mode
+    uint32_t* q4 = nullptr;     // Present in W4A16 mode
+    half* scales = nullptr;     // Present in W4A16 mode
+    int out_dim = 0;
+    int in_dim = 0;
+
+    void release() {
+        if (fp16) { cudaFree(fp16); fp16 = nullptr; }
+        if (q4) { cudaFree(q4); q4 = nullptr; }
+        if (scales) { cudaFree(scales); scales = nullptr; }
+    }
+};
+
+WeightMat upload_linear(const SafeTensorsFile& sf, const std::string& name, int out_dim, int in_dim, bool w4a16, cudaStream_t stream) {
+    WeightMat wm;
+    wm.out_dim = out_dim;
+    wm.in_dim = in_dim;
+    half* tmp = upload_as_fp16(sf, name, stream);
+    if (!w4a16) {
+        wm.fp16 = tmp;
+        return wm;
+    }
+    const size_t q_words = static_cast<size_t>(out_dim) * (in_dim >> 3);
+    const size_t n_scales = static_cast<size_t>(out_dim) * (in_dim / W4A16_GROUP_SIZE);
+    CUDA_CHECK(cudaMalloc(&wm.q4, q_words * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&wm.scales, n_scales * sizeof(half)));
+    launch_quantize_fp16_to_w4a16(tmp, wm.q4, wm.scales, out_dim, in_dim, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaFree(tmp));
+    return wm;
+}
+
 } // namespace
 
 bool load_qwen3_config(const std::string& path, Qwen3Config& cfg) {
@@ -92,22 +126,17 @@ bool load_qwen3_config(const std::string& path, Qwen3Config& cfg) {
 
 struct LayerWeights {
     half* input_ln = nullptr;
-    half* q_proj = nullptr;
-    half* k_proj = nullptr;
-    half* v_proj = nullptr;
-    half* o_proj = nullptr;
+    WeightMat q_proj, k_proj, v_proj, o_proj;
     half* q_norm = nullptr;
     half* k_norm = nullptr;
     half* post_ln = nullptr;
-    half* gate_proj = nullptr;
-    half* up_proj = nullptr;
-    half* down_proj = nullptr;
+    WeightMat gate_proj, up_proj, down_proj;
 };
 
 class Qwen3Engine {
 public:
-    Qwen3Engine(const Qwen3Config& cfg, const std::string& safetensors_path)
-        : cfg_(cfg), decode_weight_bytes_(0) {
+    Qwen3Engine(const Qwen3Config& cfg, const std::string& safetensors_path, bool w4a16)
+        : cfg_(cfg), w4a16_(w4a16), decode_weight_bytes_(0) {
         CUDA_CHECK(cudaStreamCreate(&stream_));
         CUBLAS_CHECK(cublasCreate(&cublas_));
         CUBLAS_CHECK(cublasSetStream(cublas_, stream_));
@@ -115,12 +144,22 @@ public:
         auto t0 = std::chrono::steady_clock::now();
         SafeTensorsFile sf(safetensors_path);
 
+        const int h = cfg_.hidden_size;
+        const int qd = cfg_.q_dim();
+        const int kvd = cfg_.kv_dim();
+        const int inter = cfg_.intermediate_size;
+
         embed_tokens_ = upload_as_fp16(sf, "model.embed_tokens.weight", stream_);
         final_norm_ = upload_as_fp16(sf, "model.norm.weight", stream_);
-        if (!cfg_.tie_word_embeddings && sf.has("lm_head.weight")) {
-            lm_head_ = upload_as_fp16(sf, "lm_head.weight", stream_);
+        if (w4a16_) {
+            const std::string head_name = (!cfg_.tie_word_embeddings && sf.has("lm_head.weight"))
+                ? "lm_head.weight" : "model.embed_tokens.weight";
+            lm_head_ = upload_linear(sf, head_name, cfg_.vocab_size, h, true, stream_);
         } else {
-            lm_head_ = embed_tokens_;
+            lm_head_.out_dim = cfg_.vocab_size;
+            lm_head_.in_dim = h;
+            lm_head_.fp16 = (!cfg_.tie_word_embeddings && sf.has("lm_head.weight"))
+                ? upload_as_fp16(sf, "lm_head.weight", stream_) : embed_tokens_;
         }
 
         layers_.resize(cfg_.num_hidden_layers);
@@ -128,29 +167,40 @@ public:
             const std::string p = "model.layers." + std::to_string(i) + ".";
             LayerWeights& lw = layers_[i];
             lw.input_ln  = upload_as_fp16(sf, p + "input_layernorm.weight", stream_);
-            lw.q_proj    = upload_as_fp16(sf, p + "self_attn.q_proj.weight", stream_);
-            lw.k_proj    = upload_as_fp16(sf, p + "self_attn.k_proj.weight", stream_);
-            lw.v_proj    = upload_as_fp16(sf, p + "self_attn.v_proj.weight", stream_);
-            lw.o_proj    = upload_as_fp16(sf, p + "self_attn.o_proj.weight", stream_);
+            lw.q_proj    = upload_linear(sf, p + "self_attn.q_proj.weight", qd, h, w4a16_, stream_);
+            lw.k_proj    = upload_linear(sf, p + "self_attn.k_proj.weight", kvd, h, w4a16_, stream_);
+            lw.v_proj    = upload_linear(sf, p + "self_attn.v_proj.weight", kvd, h, w4a16_, stream_);
+            lw.o_proj    = upload_linear(sf, p + "self_attn.o_proj.weight", h, qd, w4a16_, stream_);
             lw.q_norm    = upload_as_fp16(sf, p + "self_attn.q_norm.weight", stream_);
             lw.k_norm    = upload_as_fp16(sf, p + "self_attn.k_norm.weight", stream_);
             lw.post_ln   = upload_as_fp16(sf, p + "post_attention_layernorm.weight", stream_);
-            lw.gate_proj = upload_as_fp16(sf, p + "mlp.gate_proj.weight", stream_);
-            lw.up_proj   = upload_as_fp16(sf, p + "mlp.up_proj.weight", stream_);
-            lw.down_proj = upload_as_fp16(sf, p + "mlp.down_proj.weight", stream_);
+            lw.gate_proj = upload_linear(sf, p + "mlp.gate_proj.weight", inter, h, w4a16_, stream_);
+            lw.up_proj   = upload_linear(sf, p + "mlp.up_proj.weight", inter, h, w4a16_, stream_);
+            lw.down_proj = upload_linear(sf, p + "mlp.down_proj.weight", h, inter, w4a16_, stream_);
         }
         CUDA_CHECK(cudaStreamSynchronize(stream_));
 
-        const int64_t h = cfg_.hidden_size;
-        const int64_t qd = cfg_.q_dim();
-        const int64_t kvd = cfg_.kv_dim();
-        const int64_t inter = cfg_.intermediate_size;
-        const int64_t per_layer = (qd * h + 2 * kvd * h + h * qd + 3 * inter * h) * sizeof(half);
-        const int64_t head_bytes = static_cast<int64_t>(cfg_.vocab_size) * h * sizeof(half);
-        decode_weight_bytes_ = per_layer * cfg_.num_hidden_layers + head_bytes;
+        // Exact weight bytes streamed from HBM per M=1 decode step
+        auto mat_bytes = [&](int o, int i) -> int64_t {
+            if (!w4a16_) return static_cast<int64_t>(o) * i * sizeof(half);
+            return static_cast<int64_t>(o) * (i >> 3) * sizeof(uint32_t)
+                 + static_cast<int64_t>(o) * (i / W4A16_GROUP_SIZE) * sizeof(half);
+        };
+        const int64_t per_layer = mat_bytes(qd, h) + 2 * mat_bytes(kvd, h) + mat_bytes(h, qd) + 3 * mat_bytes(inter, h);
+        decode_weight_bytes_ = per_layer * cfg_.num_hidden_layers + mat_bytes(cfg_.vocab_size, h);
 
-        // Allocate KV cache [num_layers, max_seq_len, n_kv_heads, head_dim]
-        const size_t kv_layer_elems = static_cast<size_t>(cfg_.max_seq_len) * cfg_.kv_dim();
+        // Allocate compact reusable dequant scratch buffer for W4A16 batched prefill (max layer matrix = 24 MB!)
+        if (w4a16_) {
+            const size_t max_layer_elems = std::max({
+                static_cast<size_t>(qd) * h,
+                static_cast<size_t>(inter) * h,
+                static_cast<size_t>(h) * inter,
+            });
+            CUDA_CHECK(cudaMalloc(&d_dequant_scratch_, max_layer_elems * sizeof(half)));
+        }
+
+        // Allocate KV cache
+        const size_t kv_layer_elems = static_cast<size_t>(cfg_.max_seq_len) * kvd;
         k_caches_.resize(cfg_.num_hidden_layers, nullptr);
         v_caches_.resize(cfg_.num_hidden_layers, nullptr);
         for (int i = 0; i < cfg_.num_hidden_layers; ++i) {
@@ -158,7 +208,6 @@ public:
             CUDA_CHECK(cudaMalloc(&v_caches_[i], kv_layer_elems * sizeof(half)));
         }
 
-        // Allocate reusable buffers sized for single-token decode (and prefill up to max_prefill_)
         max_prefill_ = cfg_.max_seq_len;
         CUDA_CHECK(cudaMalloc(&d_toks_, static_cast<size_t>(max_prefill_) * sizeof(int)));
         CUDA_CHECK(cudaMalloc(&d_next_tok_, sizeof(int)));
@@ -181,11 +230,14 @@ public:
         for (auto* p : k_caches_) cudaFree(p);
         for (auto* p : v_caches_) cudaFree(p);
         for (auto& lw : layers_) {
-            cudaFree(lw.input_ln); cudaFree(lw.q_proj); cudaFree(lw.k_proj); cudaFree(lw.v_proj);
-            cudaFree(lw.o_proj); cudaFree(lw.q_norm); cudaFree(lw.k_norm); cudaFree(lw.post_ln);
-            cudaFree(lw.gate_proj); cudaFree(lw.up_proj); cudaFree(lw.down_proj);
+            cudaFree(lw.input_ln); lw.q_proj.release(); lw.k_proj.release(); lw.v_proj.release();
+            lw.o_proj.release(); cudaFree(lw.q_norm); cudaFree(lw.k_norm); cudaFree(lw.post_ln);
+            lw.gate_proj.release(); lw.up_proj.release(); lw.down_proj.release();
         }
-        if (lm_head_ && lm_head_ != embed_tokens_) cudaFree(lm_head_);
+        if (lm_head_.fp16 && lm_head_.fp16 != embed_tokens_) cudaFree(lm_head_.fp16);
+        if (lm_head_.q4) cudaFree(lm_head_.q4);
+        if (lm_head_.scales) cudaFree(lm_head_.scales);
+        if (d_dequant_scratch_) cudaFree(d_dequant_scratch_);
         cudaFree(embed_tokens_); cudaFree(final_norm_);
         cudaFree(d_toks_); cudaFree(d_next_tok_); cudaFree(d_x_); cudaFree(d_xb_);
         cudaFree(d_q_); cudaFree(d_k_); cudaFree(d_v_); cudaFree(d_attn_);
@@ -197,131 +249,118 @@ public:
     double load_ms() const { return load_ms_; }
     int64_t decode_weight_bytes() const { return decode_weight_bytes_; }
 
-    /// Batched cuBLAS Tensor-Core prefill for `n_tokens` starting at KV position `start_pos`.
-    /// Reads every weight matrix ONCE instead of `n_tokens` times, writing logits for the LAST token.
+    void matvec(const WeightMat& wm, const half* x, half* y, bool use_cublas) {
+        if (w4a16_) {
+            launch_gemv_w4a16(wm.q4, wm.scales, x, y, wm.out_dim, wm.in_dim, stream_);
+        } else if (use_cublas) {
+            const float alpha = 1.0f, beta = 0.0f;
+            CUBLAS_CHECK(cublasGemmEx(
+                cublas_, CUBLAS_OP_T, CUBLAS_OP_N,
+                wm.out_dim, 1, wm.in_dim,
+                &alpha, wm.fp16, CUDA_R_16F, wm.in_dim,
+                x, CUDA_R_16F, wm.in_dim,
+                &beta, y, CUDA_R_16F, wm.out_dim,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT
+            ));
+        } else {
+            launch_gemv_fp16_warp(wm.fp16, x, y, wm.out_dim, wm.in_dim, stream_);
+        }
+    }
+
+    void matmul_prefill(const WeightMat& wm, const half* X, half* Y, int T) {
+        const half* W = wm.fp16;
+        if (w4a16_) {
+            launch_dequantize_w4a16_to_fp16(wm.q4, wm.scales, d_dequant_scratch_, wm.out_dim, wm.in_dim, stream_);
+            W = d_dequant_scratch_;
+        }
+        const float alpha = 1.0f, beta = 0.0f;
+        CUBLAS_CHECK(cublasGemmEx(
+            cublas_, CUBLAS_OP_T, CUBLAS_OP_N,
+            wm.out_dim, T, wm.in_dim,
+            &alpha, W, CUDA_R_16F, wm.in_dim,
+            X, CUDA_R_16F, wm.in_dim,
+            &beta, Y, CUDA_R_16F, wm.out_dim,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT
+        ));
+    }
+
     void forward_prefill(const int* token_ids, int n_tokens, int start_pos) {
         CUDA_CHECK(cudaMemcpyAsync(d_toks_, token_ids, static_cast<size_t>(n_tokens) * sizeof(int), cudaMemcpyHostToDevice, stream_));
         launch_embedding_lookup(embed_tokens_, d_toks_, d_x_, n_tokens, cfg_.hidden_size, stream_);
 
         const int h = cfg_.hidden_size;
-        const int qd = cfg_.q_dim();
-        const int kvd = cfg_.kv_dim();
         const int inter = cfg_.intermediate_size;
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg_.head_dim));
-        const float alpha = 1.0f;
-        const float beta = 0.0f;
-
-        // Row-major Y[T, out] = X[T, in] @ W[out, in]^T
-        // In col-major view: Y_cm[out, T] = W_cm[in, out]^T @ X_cm[in, T]
-        auto matmul = [&](const half* W, const half* X, half* Y, int out_dim, int in_dim, int T) {
-            CUBLAS_CHECK(cublasGemmEx(
-                cublas_, CUBLAS_OP_T, CUBLAS_OP_N,
-                out_dim, T, in_dim,
-                &alpha,
-                W, CUDA_R_16F, in_dim,
-                X, CUDA_R_16F, in_dim,
-                &beta,
-                Y, CUDA_R_16F, out_dim,
-                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT
-            ));
-        };
 
         for (int i = 0; i < cfg_.num_hidden_layers; ++i) {
             const LayerWeights& lw = layers_[i];
-
             launch_rmsnorm(d_x_, lw.input_ln, d_xb_, n_tokens, h, cfg_.rms_norm_eps, stream_);
-            matmul(lw.q_proj, d_xb_, d_q_, qd, h, n_tokens);
-            matmul(lw.k_proj, d_xb_, d_k_, kvd, h, n_tokens);
-            matmul(lw.v_proj, d_xb_, d_v_, kvd, h, n_tokens);
+            matmul_prefill(lw.q_proj, d_xb_, d_q_, n_tokens);
+            matmul_prefill(lw.k_proj, d_xb_, d_k_, n_tokens);
+            matmul_prefill(lw.v_proj, d_xb_, d_v_, n_tokens);
 
             launch_qk_rmsnorm_rope_batched_inplace(d_q_, lw.q_norm, n_tokens, cfg_.num_attention_heads, cfg_.head_dim, start_pos, cfg_.rms_norm_eps, cfg_.rope_theta, stream_);
             launch_qk_rmsnorm_rope_batched_inplace(d_k_, lw.k_norm, n_tokens, cfg_.num_key_value_heads, cfg_.head_dim, start_pos, cfg_.rms_norm_eps, cfg_.rope_theta, stream_);
 
             launch_gqa_prefill_attention(
-                d_q_, d_k_, d_v_,
-                k_caches_[i], v_caches_[i], d_attn_,
+                d_q_, d_k_, d_v_, k_caches_[i], v_caches_[i], d_attn_,
                 n_tokens, cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
                 start_pos, attn_scale, stream_
             );
 
-            matmul(lw.o_proj, d_attn_, d_xb_, h, qd, n_tokens);
+            matmul_prefill(lw.o_proj, d_attn_, d_xb_, n_tokens);
             launch_residual_add_inplace(d_x_, d_xb_, static_cast<int64_t>(n_tokens) * h, stream_);
 
             launch_rmsnorm(d_x_, lw.post_ln, d_xb_, n_tokens, h, cfg_.rms_norm_eps, stream_);
-            matmul(lw.gate_proj, d_xb_, d_gate_, inter, h, n_tokens);
-            matmul(lw.up_proj, d_xb_, d_up_, inter, h, n_tokens);
+            matmul_prefill(lw.gate_proj, d_xb_, d_gate_, n_tokens);
+            matmul_prefill(lw.up_proj, d_xb_, d_up_, n_tokens);
             launch_swiglu(d_gate_, d_up_, d_act_, static_cast<int64_t>(n_tokens) * inter, stream_);
-            matmul(lw.down_proj, d_act_, d_xb_, h, inter, n_tokens);
+            matmul_prefill(lw.down_proj, d_act_, d_xb_, n_tokens);
             launch_residual_add_inplace(d_x_, d_xb_, static_cast<int64_t>(n_tokens) * h, stream_);
         }
 
-        // Only compute final RMSNorm + lm_head logits for the LAST prompt token!
         const half* last_x = d_x_ + static_cast<int64_t>(n_tokens - 1) * h;
         launch_rmsnorm(last_x, final_norm_, d_xb_, 1, h, cfg_.rms_norm_eps, stream_);
-        matmul(lm_head_, d_xb_, d_logits_, cfg_.vocab_size, h, 1);
+        matvec(lm_head_, d_xb_, d_logits_, false); // Uses fused W4A16 GEMV (avoids 622 MB lm_head scratch!)
     }
 
-    /// Single-token autoregressive decode at KV position `pos`.
     void forward_token(int token_id, int pos, bool use_cublas) {
         CUDA_CHECK(cudaMemcpyAsync(d_toks_, &token_id, sizeof(int), cudaMemcpyHostToDevice, stream_));
         launch_embedding_lookup(embed_tokens_, d_toks_, d_x_, 1, cfg_.hidden_size, stream_);
 
         const int h = cfg_.hidden_size;
-        const int qd = cfg_.q_dim();
-        const int kvd = cfg_.kv_dim();
         const int inter = cfg_.intermediate_size;
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg_.head_dim));
 
-        auto matvec = [&](const half* W, const half* x, half* y, int out_dim, int in_dim) {
-            if (use_cublas) {
-                const float alpha = 1.0f;
-                const float beta = 0.0f;
-                CUBLAS_CHECK(cublasGemmEx(
-                    cublas_, CUBLAS_OP_T, CUBLAS_OP_N,
-                    out_dim, 1, in_dim,
-                    &alpha,
-                    W, CUDA_R_16F, in_dim,
-                    x, CUDA_R_16F, in_dim,
-                    &beta,
-                    y, CUDA_R_16F, out_dim,
-                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT
-                ));
-            } else {
-                launch_gemv_fp16_warp(W, x, y, out_dim, in_dim, stream_);
-            }
-        };
-
         for (int i = 0; i < cfg_.num_hidden_layers; ++i) {
             const LayerWeights& lw = layers_[i];
-
             launch_rmsnorm(d_x_, lw.input_ln, d_xb_, 1, h, cfg_.rms_norm_eps, stream_);
-            matvec(lw.q_proj, d_xb_, d_q_, qd, h);
-            matvec(lw.k_proj, d_xb_, d_k_, kvd, h);
-            matvec(lw.v_proj, d_xb_, d_v_, kvd, h);
+            matvec(lw.q_proj, d_xb_, d_q_, use_cublas);
+            matvec(lw.k_proj, d_xb_, d_k_, use_cublas);
+            matvec(lw.v_proj, d_xb_, d_v_, use_cublas);
 
             launch_qk_rmsnorm_rope_inplace(d_q_, lw.q_norm, cfg_.num_attention_heads, cfg_.head_dim, pos, cfg_.rms_norm_eps, cfg_.rope_theta, stream_);
             launch_qk_rmsnorm_rope_inplace(d_k_, lw.k_norm, cfg_.num_key_value_heads, cfg_.head_dim, pos, cfg_.rms_norm_eps, cfg_.rope_theta, stream_);
 
             launch_gqa_decode_attention(
-                d_q_, d_k_, d_v_,
-                k_caches_[i], v_caches_[i], d_attn_,
+                d_q_, d_k_, d_v_, k_caches_[i], v_caches_[i], d_attn_,
                 cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
                 pos, attn_scale, stream_
             );
 
-            matvec(lw.o_proj, d_attn_, d_xb_, h, qd);
+            matvec(lw.o_proj, d_attn_, d_xb_, use_cublas);
             launch_residual_add_inplace(d_x_, d_xb_, h, stream_);
 
             launch_rmsnorm(d_x_, lw.post_ln, d_xb_, 1, h, cfg_.rms_norm_eps, stream_);
-            matvec(lw.gate_proj, d_xb_, d_gate_, inter, h);
-            matvec(lw.up_proj, d_xb_, d_up_, inter, h);
+            matvec(lw.gate_proj, d_xb_, d_gate_, use_cublas);
+            matvec(lw.up_proj, d_xb_, d_up_, use_cublas);
             launch_swiglu(d_gate_, d_up_, d_act_, inter, stream_);
-            matvec(lw.down_proj, d_act_, d_xb_, h, inter);
+            matvec(lw.down_proj, d_act_, d_xb_, use_cublas);
             launch_residual_add_inplace(d_x_, d_xb_, h, stream_);
         }
 
         launch_rmsnorm(d_x_, final_norm_, d_xb_, 1, h, cfg_.rms_norm_eps, stream_);
-        matvec(lm_head_, d_xb_, d_logits_, cfg_.vocab_size, h);
+        matvec(lm_head_, d_xb_, d_logits_, use_cublas);
     }
 
     int greedy_next_token() {
@@ -345,6 +384,7 @@ public:
 
 private:
     Qwen3Config cfg_;
+    bool w4a16_ = false;
     int64_t decode_weight_bytes_;
     int max_prefill_ = 512;
     double load_ms_ = 0.0;
@@ -354,7 +394,8 @@ private:
 
     half* embed_tokens_ = nullptr;
     half* final_norm_ = nullptr;
-    half* lm_head_ = nullptr;
+    WeightMat lm_head_;
+    half* d_dequant_scratch_ = nullptr;
     std::vector<LayerWeights> layers_;
     std::vector<half*> k_caches_;
     std::vector<half*> v_caches_;
@@ -375,7 +416,7 @@ private:
 
 struct EngineHandle { Qwen3Engine* ptr; };
 
-extern "C" EngineHandle* fq_create(const char* config_path, const char* safetensors_path, int max_seq_len) {
+extern "C" EngineHandle* fq_create_v2(const char* config_path, const char* safetensors_path, int max_seq_len, int w4a16) {
     Qwen3Config cfg;
     if (!load_qwen3_config(config_path, cfg)) {
         std::fprintf(stderr, "[flashqwen] failed to read config: %s\n", config_path);
@@ -383,7 +424,7 @@ extern "C" EngineHandle* fq_create(const char* config_path, const char* safetens
     }
     cfg.max_seq_len = max_seq_len;
     auto* h = new EngineHandle();
-    h->ptr = new Qwen3Engine(cfg, safetensors_path);
+    h->ptr = new Qwen3Engine(cfg, safetensors_path, w4a16 != 0);
     return h;
 }
 
