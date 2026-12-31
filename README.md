@@ -34,7 +34,7 @@ A minimal, **zero-Python, zero-PyTorch C++20 + custom CUDA inference engine** fo
 
 Built from first principles to run **bare-metal GPU inference** on NVIDIA **T4 (`sm_75`)** through **H100 (`sm_90`)** with full numerical parity tests against FP32 CPU references and live PyTorch `transformers`.
 
-> **Tested directly on:** [`cosmichackerx/qwen3-1.7b-codereason`](https://huggingface.co/cosmichackerx/qwen3-1.7b-codereason) (28 layers, GQA 16Q/8KV, `head_dim=128`, QK-Norm, `vocab=151,936`).
+> **Multi-model tested on:** [`cosmichackerx/qwen3-1.7b-codereason`](https://huggingface.co/cosmichackerx/qwen3-1.7b-codereason) (1 shard, 28 layers, `127.8 tok/s` W4A16) **AND** [`cosmichackerx/qwen3-4b-cybersec-defender`](https://huggingface.co/cosmichackerx/qwen3-4b-cybersec-defender) (2 shards, 36 layers, `8.05 GB` FP16 → `2.16 GB` W4A16, `53.1 tok/s` in `3.51 GB` VRAM!).
 
 ## Architecture
 
@@ -82,7 +82,21 @@ flowchart LR
   - **`1,928.9 MB` total VRAM** (`1.70×` less than PyTorch FP16), **`49.56 ms` TTFT** (`1.37×` faster than PyTorch), **`1,235.3 ms` load** (`11.4×` faster than PyTorch).
   - **Honest Engineering Note:** `W4A16` runs at `123.7 GB/s` (`38.7%` of T4 peak), leaving ~**`1.7×` extra headroom** for coalesced `uint4` packed-weight loads (`v1.3` Marlin-style kernel → **`~200+ tok/s`**!). Symmetric RTN INT4 retains `0.995331` weight cosine similarity and `top1_token_match=True` (`0.930411` logit cosine similarity vs FP16), producing coherent `<think>` reasoning (*"Okay, let's see. The user wants me to write an O(1) space Fibonacci function in Python..."*). \*First FP16 run `3,331.0 ms` includes OS cold `mmap` page-in; warm `mmap` load measured `1,014.2 ms` (`13.8×` faster than PyTorch).
 
-### CUDA Kernel Numerical Parity (`ctest`, `0.47s` — 8/8 PASS)
+### Multi-Model 2-Shard Proof (`v1.3.0`, `SafeTensorsSet` Auto-Sharding)
+
+| Model | Shards | FP16 Size | W4A16 Weights/Step | Total VRAM | TTFT | Decode (`tok/s`) | Sample Output |
+|---|---:|---:|---:|---:|---:|---:|---|
+| [`qwen3-1.7b-codereason`](https://huggingface.co/cosmichackerx/qwen3-1.7b-codereason) | `1` | `3.44 GB` | **`922.9 MB`** | **`1,928.9 MB`** | `49.56 ms` | **`127.84`** (`6.08×` PyTorch) | `<think> Okay, let's see. The user wants me to write an O(1) space Fibonacci...` |
+| [`qwen3-4b-cybersec-defender`](https://huggingface.co/cosmichackerx/qwen3-4b-cybersec-defender) | `2` | `8.05 GB` | **`2,157.7 MB`** | **`3,508.9 MB`** | `132.97 ms` *(45 tok)* | **`53.09`** (`120.1 GB/s`) | `cursor.execute("SELECT * FROM users WHERE email = %s", (email,))` |
+
+### Turing `sm_75` Kernel A/B Ablation (`W4A16` Decode, `qwen3-1.7b`)
+
+| Kernel Layout | Decode (`tok/s`) | Effective BW | Finding |
+|---|---:|---:|---|
+| **`uint32_t` (8 weights/lane, 4 warps/block) — default** | **`127.84`** | **`123.7 GB/s` (`38.7%`)** | **Winner (`+6.6%`):** lower register pressure keeps more active warps on `sm_75` |
+| `uint4` (32 weights/lane, 4 warps/block) | `119.88` | `116.0 GB/s` (`36.3%`) | Fewer loads, but higher register pressure + serial loop hurt Turing occupancy |
+
+### CUDA Kernel Numerical Parity (`ctest`, `0.45s` — 8/8 PASS)
 
 | Test | Metric vs FP32 / CPU Ref | Status |
 |---|---:|:---:|
