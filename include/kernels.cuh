@@ -7,11 +7,48 @@
 
 namespace flashqwen {
 
+/// Symmetric group-wise INT4 quantization group size (32 FP16 weights -> 4 uint32_t + 1 half scale = 18 bytes = 4.5 bits/weight).
+constexpr int W4A16_GROUP_SIZE = 32;
+
 /// Convert raw BF16 weights on GPU into FP16 (ideal for T4 sm_75 Tensor Cores / half2).
 void launch_bf16_to_fp16(const __nv_bfloat16* src, half* dst, int64_t n, cudaStream_t stream = nullptr);
 
 /// Convert raw FP32 weights on GPU into FP16.
 void launch_fp32_to_fp16(const float* src, half* dst, int64_t n, cudaStream_t stream = nullptr);
+
+/// Quantize FP16 row-major weight matrix [out_dim, in_dim] into symmetric group-wise W4A16 on GPU.
+/// `qweight`: [out_dim, in_dim / 8] uint32_t (8 unsigned 4-bit nibbles, offset by +8 -> [-8..7])
+/// `scales`:  [out_dim, in_dim / W4A16_GROUP_SIZE] half
+void launch_quantize_fp16_to_w4a16(
+    const half* src,
+    uint32_t* qweight,
+    half* scales,
+    int out_dim,
+    int in_dim,
+    cudaStream_t stream = nullptr
+);
+
+/// Dequantize a W4A16 matrix back to FP16 scratch buffer (used for batched cuBLAS prefill).
+void launch_dequantize_w4a16_to_fp16(
+    const uint32_t* qweight,
+    const half* scales,
+    half* dst,
+    int out_dim,
+    int in_dim,
+    cudaStream_t stream = nullptr
+);
+
+/// Fused W4A16 INT4 dequant-GEMV for memory-bandwidth-bound M=1 decode (~3.56x less HBM traffic than FP16!):
+/// y[out_dim] = dequant(qweight, scales) @ x[in_dim]
+void launch_gemv_w4a16(
+    const uint32_t* qweight,
+    const half* scales,
+    const half* x,
+    half* y,
+    int out_dim,
+    int in_dim,
+    cudaStream_t stream = nullptr
+);
 
 /// Token embedding gather: out[b, :] = table[tokens[b], :]
 void launch_embedding_lookup(
@@ -35,7 +72,6 @@ void launch_rmsnorm(
 );
 
 /// Fused Qwen3 per-head QK-RMSNorm + NeoX half-split RoPE applied in-place.
-/// x shape: [n_tokens, n_heads, head_dim]; position of token t is `start_pos + t`.
 void launch_qk_rmsnorm_rope_inplace(
     half* x,
     const half* norm_weight,
@@ -65,9 +101,8 @@ void launch_swiglu(const half* gate, const half* up, half* out, int64_t n, cudaS
 /// Elementwise residual addition: x[i] += y[i]
 void launch_residual_add_inplace(half* x, const half* y, int64_t n, cudaStream_t stream = nullptr);
 
-/// Memory-bandwidth-optimized FP16 GEMV for decode step (M=1):
-/// y[out_dim] = W[out_dim, in_dim] @ x[in_dim]
-/// Uses 128-bit float4 vectorized loads (8 FP16/load) + warp shuffle reductions.
+/// Memory-bandwidth-optimized FP16 GEMV for decode step (M=1).
+/// Uses 4-warp half2 kernel tuned for Tesla T4 sm_75 (212.8 GB/s / 66.5% peak HBM BW).
 void launch_gemv_fp16_warp(
     const half* W,
     const half* x,
@@ -79,12 +114,12 @@ void launch_gemv_fp16_warp(
 
 /// Fused single-pass causal GQA attention for decode step (1 query token at `pos`).
 void launch_gqa_decode_attention(
-    const half* q,             // [n_q_heads, head_dim]
-    const half* k_new,         // [n_kv_heads, head_dim]
-    const half* v_new,         // [n_kv_heads, head_dim]
-    half* k_cache,             // [max_seq_len, n_kv_heads, head_dim]
-    half* v_cache,             // [max_seq_len, n_kv_heads, head_dim]
-    half* out,                 // [n_q_heads, head_dim]
+    const half* q,
+    const half* k_new,
+    const half* v_new,
+    half* k_cache,
+    half* v_cache,
+    half* out,
     int n_q_heads,
     int n_kv_heads,
     int head_dim,
@@ -93,16 +128,14 @@ void launch_gqa_decode_attention(
     cudaStream_t stream = nullptr
 );
 
-/// Fused batched causal GQA prefill attention:
-/// Stores K/V [n_tokens, n_kv_heads, head_dim] into cache at [start_pos..start_pos+n_tokens-1]
-/// and computes causal attention for every (token, q_head) pair using online FP32 softmax.
+/// Fused batched causal GQA prefill attention.
 void launch_gqa_prefill_attention(
-    const half* q,             // [n_tokens, n_q_heads, head_dim]
-    const half* k_new,         // [n_tokens, n_kv_heads, head_dim]
-    const half* v_new,         // [n_tokens, n_kv_heads, head_dim]
-    half* k_cache,             // [max_seq_len, n_kv_heads, head_dim]
-    half* v_cache,             // [max_seq_len, n_kv_heads, head_dim]
-    half* out,                 // [n_tokens, n_q_heads, head_dim]
+    const half* q,
+    const half* k_new,
+    const half* v_new,
+    half* k_cache,
+    half* v_cache,
+    half* out,
     int n_tokens,
     int n_q_heads,
     int n_kv_heads,
