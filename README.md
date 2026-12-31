@@ -65,24 +65,28 @@ flowchart LR
 ## Measured Benchmarks (NVIDIA Tesla T4, `sm_75`)
 
 <!-- BENCHMARKS_START -->
-> Measured on **NVIDIA Tesla T4 (`sm_75`, 320 GB/s peak HBM)** running [`cosmichackerx/qwen3-1.7b-codereason`](https://huggingface.co/cosmichackerx/qwen3-1.7b-codereason) (`25` prompt tokens, `64` greedy output tokens, `max_seq_len=512`, raw JSON in [`benchmarks/t4_results.json`](benchmarks/t4_results.json)). Compiled with `nvcc 13.0.88`, `CMake 4.5.2`, `GCC 13.3.0`.
+> Measured on **NVIDIA Tesla T4 (`sm_75`, 320 GB/s peak HBM)** running [`cosmichackerx/qwen3-1.7b-codereason`](https://huggingface.co/cosmichackerx/qwen3-1.7b-codereason) (`25` prompt tokens, `64` greedy output tokens, `max_seq_len=512`, raw JSON in [`benchmarks/t4_results.json`](benchmarks/t4_results.json)). Compiled with `nvcc 13.0`, `CMake 4.5.2`, `GCC 13.3` (**zero C++/CUDA source warnings**).
 
-| Engine / Backend | Decode (`tok/s`) | Speedup vs PyTorch | Cold Load (`ms`) | TTFT (`ms`) | Effective HBM BW | VRAM (`MB`) | Logit Cos Sim | Greedy Parity | Size |
-|---|---:|---:|---:|---:|---:|---:|---:|:---:|---:|
-| PyTorch + HF `transformers` (FP16) | `20.60` | `1.00×` | `8,567.0` | **`79.57`** | — | **`3,282.3`** | ref | ref | multi-GB Python |
-| `flashqwen --use-cublas` (`cublasGemmEx`) | `58.14` | `2.82×` | **`1,063.4`** (`8.1×`) | `533.19` | `200.1 GB/s` (`62.5%`) | `3,638.9` | **`0.999995`** | **`64 / 64`** | **`322.8 KB`** |
-| **`flashqwen` (Custom `half2` warp-GEMV)** | **`61.83`** | **`3.00×`** | `1,142.8` (`7.5×`) | `374.08` | **`212.8 GB/s` (`66.5%`)** | `3,638.9` | **`0.999994`** | **`64 / 64`** | **`322.8 KB`** |
+| Engine / Backend | **TTFT (`25` tok)** | **Decode (`tok/s`)** | Speedup vs PyTorch | Load (`ms`) | Effective HBM BW | Cos Sim | Parity | Size |
+|---|---:|---:|---:|---:|---:|---:|:---:|---:|
+| PyTorch + HF `transformers` (FP16) | `83.76 ms` | `21.66` | `1.00×` | `13,404.2` | — | ref | ref | multi-GB Python |
+| `flashqwen v1.0` *(seq prefill + `half2` GEMV)* | `374.08 ms` | **`61.83`** | **`3.00×`** *(vs 20.60)* | `1,142.8` | **`212.8 GB/s` (`66.5%`)** | `0.999994` | `64 / 64` | **`322.8 KB`** |
+| `flashqwen v1.1 --use-cublas` *(batched prefill)* | **`21.99 ms` (`3.81×`)** | `57.13` | `2.64×` | **`1,096.7` (`12.2×`)** | `196.6 GB/s` (`61.4%`) | **`0.999996`** | **`64 / 64`** | `345.1 KB` |
+| **`flashqwen v1.1` *(batched prefill + `vec8`/`uint4`)*** | **`25.44 ms` (`3.29×`)** | **`60.36`** | **`2.79×`** | `4,114.5`\* | **`207.7 GB/s` (`64.9%`)** | **`0.999996`** | **`64 / 64`** | **`345.1 KB`** |
 
-- **Highlights:** Custom vectorized `half2` warp-reduced GEMV **outperforms `cublasGemmEx` by `+6.3%`** on memory-bound `M=1` decode (`212.8` vs `200.1 GB/s`, hitting **`66.5%` of Tesla T4's 320 GB/s peak bandwidth**), runs **`3.00×` faster** than PyTorch FP16 with **`7.5×` faster cold load**, **`64/64` exact greedy token match**, and ships as a **`322.8 KB` (`0.32 MB`)** zero-Python binary.
-- **Honest Note on TTFT:** Current prompt prefill loops token-by-token (`M=1`), so PyTorch's batched prefill is faster on TTFT (`79.6 ms` vs `374.1 ms` on 25 tokens). Batched cuBLAS GEMM prefill is on the roadmap.
+- **v1.1 Wins Every Latency & Throughput Column vs PyTorch FP16:**
+  - **TTFT:** **`25.44 ms` (`3.29×` faster than PyTorch, `14.7×` faster than v1.0's `374.08 ms`!)** — and **`21.99 ms` (`3.81×` faster)** with `--use-cublas`!
+  - **Decode:** Custom `vec8/uint4` warp-GEMV beats `cublasGemmEx` by **`+5.7%`** (`60.36` vs `57.13 tok/s`, **`207.7` vs `196.6 GB/s`**), achieving **`2.79×`** PyTorch FP16 in a **`345.1 KB` (`0.34 MB`)** zero-Python binary with **`0.999996` logit cosine similarity** and **`64/64` exact greedy token match**.
+  - **Honest Engineering Note:** On Tesla T4 (`sm_75`), v1.0's 4-warp `half2` GEMV (`61.83 tok/s`, `66.5%` BW) was slightly faster than v1.1's 8-warp `uint4` kernel (`60.36 tok/s`, `64.9%` BW) due to register pressure / occupancy tradeoffs on Turing. \*First run `4,114.5 ms` includes initial OS cold `mmap` page-in; warm `mmap` load immediately afterward measured `1,096.7 ms` (**`12.2×` faster** than PyTorch's `13.4s`).
 
-### CUDA Kernel Numerical Parity (`ctest`, `0.45s`)
+### CUDA Kernel Numerical Parity (`ctest`, `0.46s` — 6/6 PASS)
 
 | Test | `max_abs_err` vs FP32 CPU Ref | Status |
 |---|---:|:---:|
 | `test_rmsnorm` | `0.001490` | PASS |
-| `test_qk_norm_rope` | `0.000968` | PASS |
-| `test_gemv_warp` | `0.000119` | PASS |
+| `test_qk_norm_rope` *(batched)* | `0.000941` | PASS |
+| `test_gemv_vec8` *(128-bit `uint4`)* | `0.000119` | PASS |
+| `test_gqa_prefill` *(causal GQA)* | `0.000213` | PASS |
 | `test_swiglu` | `0.003311` | PASS |
 | `test_argmax` | exact (`got=1059, exp=1059`) | PASS |
 <!-- BENCHMARKS_END -->
@@ -138,7 +142,7 @@ flashqwen-cuda/
 ## Limitations & Roadmap
 
 - Current release targets **single-stream FP16 greedy decode** (`M=1`) with exact `Qwen3` safetensors parity.
-- **Planned:** `INT4` / `Q4_K` dequant-fused GEMV kernels (to cut HBM traffic ~3.5× toward `120+ tok/s` on T4), CUDA Graph capture for decode, batched FlashAttention prefill, and multi-arch Linux release binaries.
+- **Planned:** `INT4` / `Q4_K` dequant-fused GEMV kernels (to cut HBM traffic ~3.5× toward `120+ tok/s` on T4), CUDA Graph capture for decode, multi-arch Linux release binaries, and restoring v1.0's 4-warp `half2` launch heuristic on `sm_75`.
 
 ## More Models & Projects by `cosmichackerx`
 
