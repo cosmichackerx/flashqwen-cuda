@@ -63,7 +63,6 @@ int main(int argc, char** argv) {
     if (model_dir.empty()) { std::fprintf(stderr, "Error: --model-dir is required.\n"); return 1; }
     const bool w4a16 = (quant == "w4a16" || quant == "int4");
     const std::string cfg_path = model_dir + "/config.json";
-    const std::string st_path = model_dir + "/model.safetensors";
 
     flashqwen::Qwen3Config cfg;
     if (!flashqwen::load_qwen3_config(cfg_path, cfg)) { std::fprintf(stderr, "Error: failed to read %s\n", cfg_path.c_str()); return 1; }
@@ -73,7 +72,7 @@ int main(int argc, char** argv) {
     cudaDeviceProp prop {};
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
 
-    auto* eng = flashqwen::fq_create_v2(cfg_path.c_str(), st_path.c_str(), max_seq_len, w4a16 ? 1 : 0);
+    auto* eng = flashqwen::fq_create_v2(cfg_path.c_str(), model_dir.c_str(), max_seq_len, w4a16 ? 1 : 0);
     const double load_ms = flashqwen::fq_load_ms(eng);
     const int64_t weight_bytes = flashqwen::fq_decode_weight_bytes(eng);
 
