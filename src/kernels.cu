@@ -71,10 +71,9 @@ __global__ void rmsnorm_kernel(
     if (lane == 0) shared[wid] = sum_sq;
     __syncthreads();
 
-    float total = 0.0f;
     if (wid == 0) {
         int nwarps = (blockDim.x + 31) >> 5;
-        total = (lane < nwarps) ? shared[lane] : 0.0f;
+        float total = (lane < nwarps) ? shared[lane] : 0.0f;
         total = warp_reduce_sum(total);
         if (lane == 0) shared[0] = rsqrtf(total / static_cast<float>(dim) + eps);
     }
@@ -87,20 +86,22 @@ __global__ void rmsnorm_kernel(
     }
 }
 
-/// Fused Qwen3 per-head QK-RMSNorm + NeoX half-split RoPE.
-/// One block per head; expects blockDim.x == head_dim (or >= head_dim/2).
-__global__ void qk_rmsnorm_rope_kernel(
+/// Fused Qwen3 per-head QK-RMSNorm + NeoX half-split RoPE (supports batched [n_tokens, n_heads, head_dim]).
+/// Grid: (n_heads, n_tokens)
+__global__ void qk_rmsnorm_rope_batched_kernel(
     half* __restrict__ x,
     const half* __restrict__ norm_weight,
+    int n_heads,
     int head_dim,
-    int pos,
+    int start_pos,
     float eps,
     float rope_theta
 ) {
     const int head = blockIdx.x;
-    half* h = x + static_cast<int64_t>(head) * head_dim;
+    const int tok = blockIdx.y;
+    const int pos = start_pos + tok;
+    half* h = x + (static_cast<int64_t>(tok) * n_heads + head) * head_dim;
 
-    // 1) Compute RMSNorm inverse scale in FP32
     float sum_sq = 0.0f;
     for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
         float v = __half2float(h[i]);
@@ -108,7 +109,7 @@ __global__ void qk_rmsnorm_rope_kernel(
     }
     sum_sq = warp_reduce_sum(sum_sq);
     __shared__ float shared[32];
-    __shared__ float buf[256]; // head_dim <= 256 (Qwen3 head_dim == 128)
+    __shared__ float buf[256];
     int lane = threadIdx.x & 31;
     int wid = threadIdx.x >> 5;
     if (lane == 0) shared[wid] = sum_sq;
@@ -128,7 +129,6 @@ __global__ void qk_rmsnorm_rope_kernel(
     }
     __syncthreads();
 
-    // 2) NeoX / Hugging Face Qwen3 RoPE half-split rotation
     int half_d = head_dim >> 1;
     for (int i = threadIdx.x; i < half_d; i += blockDim.x) {
         float freq = 1.0f / powf(rope_theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));
@@ -158,8 +158,53 @@ __global__ void residual_add_kernel(half* __restrict__ x, const half* __restrict
     }
 }
 
-/// Memory-bandwidth-bound FP16 GEMV (decode M=1).
-/// Assigns 4 warps per block = 4 output rows per block; vectorized half2 loads!
+/// Roofline-optimized FP16 GEMV (decode M=1).
+/// Uses 128-bit float4 vectorized loads (8 FP16 per thread per instruction) + warp shuffle.
+/// Assigns 8 warps per block = 8 output rows per block for high SM occupancy on T4 sm_75.
+__global__ void gemv_fp16_vec8_kernel(
+    const half* __restrict__ W,
+    const half* __restrict__ x,
+    half* __restrict__ y,
+    int out_dim,
+    int in_dim
+) {
+    const int warp_in_block = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * (blockDim.x >> 5) + warp_in_block;
+    if (row >= out_dim) return;
+
+    const int n_vec8 = in_dim >> 3; // in_dim / 8
+    const uint4* W8 = reinterpret_cast<const uint4*>(W + static_cast<int64_t>(row) * in_dim);
+    const uint4* x8 = reinterpret_cast<const uint4*>(x);
+
+    float acc = 0.0f;
+    for (int k = lane; k < n_vec8; k += WARP_SIZE) {
+        uint4 wv = W8[k];
+        uint4 xv = x8[k];
+        const half2* wh = reinterpret_cast<const half2*>(&wv);
+        const half2* xh = reinterpret_cast<const half2*>(&xv);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 wf = __half22float2(wh[j]);
+            float2 xf = __half22float2(xh[j]);
+            acc = fmaf(wf.x, xf.x, acc);
+            acc = fmaf(wf.y, xf.y, acc);
+        }
+    }
+    const int tail_start = n_vec8 << 3;
+    if (tail_start < in_dim) {
+        const half* W_row = W + static_cast<int64_t>(row) * in_dim;
+        for (int k = tail_start + lane; k < in_dim; k += WARP_SIZE) {
+            acc = fmaf(__half2float(W_row[k]), __half2float(x[k]), acc);
+        }
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) {
+        y[row] = __float2half_rn(acc);
+    }
+}
+
+/// Fallback half2 warp GEMV for unaligned pointers / small dims.
 __global__ void gemv_fp16_warp_kernel(
     const half* __restrict__ W,
     const half* __restrict__ x,
@@ -180,11 +225,12 @@ __global__ void gemv_fp16_warp_kernel(
     for (int k = lane; k < in_dim2; k += WARP_SIZE) {
         float2 wv = __half22float2(W2[k]);
         float2 xv = __half22float2(x2[k]);
-        acc += wv.x * xv.x + wv.y * xv.y;
+        acc = fmaf(wv.x, xv.x, acc);
+        acc = fmaf(wv.y, xv.y, acc);
     }
     if ((in_dim & 1) && lane == 0) {
         const half* W_row = W + static_cast<int64_t>(row) * in_dim;
-        acc += __half2float(W_row[in_dim - 1]) * __half2float(x[in_dim - 1]);
+        acc = fmaf(__half2float(W_row[in_dim - 1]), __half2float(x[in_dim - 1]), acc);
     }
     acc = warp_reduce_sum(acc);
     if (lane == 0) {
@@ -192,53 +238,59 @@ __global__ void gemv_fp16_warp_kernel(
     }
 }
 
-/// Fused single-pass causal GQA attention (decode step, online softmax in FP32).
-/// One block per query head; first stores current K/V into cache.
-__global__ void gqa_decode_attention_kernel(
-    const half* __restrict__ q,
+/// Copy batched K/V tokens [n_tokens, n_kv_heads, head_dim] into contiguous KV cache at start_pos.
+__global__ void store_kv_batched_kernel(
     const half* __restrict__ k_new,
     const half* __restrict__ v_new,
     half* __restrict__ k_cache,
     half* __restrict__ v_cache,
+    int n_tokens,
+    int kv_stride,
+    int start_pos
+) {
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t total = static_cast<int64_t>(n_tokens) * kv_stride;
+    if (idx < total) {
+        int64_t dst = static_cast<int64_t>(start_pos) * kv_stride + idx;
+        k_cache[dst] = k_new[idx];
+        v_cache[dst] = v_new[idx];
+    }
+}
+
+/// Fused single-pass causal GQA attention (both decode and batched prefill).
+/// Grid: (n_q_heads, n_tokens). Assumes K/V for 0..start_pos+n_tokens-1 already stored in cache.
+__global__ void gqa_causal_attention_kernel(
+    const half* __restrict__ q,
+    const half* __restrict__ k_cache,
+    const half* __restrict__ v_cache,
     half* __restrict__ out,
     int n_q_heads,
     int n_kv_heads,
     int head_dim,
-    int pos,
+    int start_pos,
     float scale
 ) {
     const int qh = blockIdx.x;
-    if (qh >= n_q_heads) return;
+    const int tok = blockIdx.y;
+    const int pos = start_pos + tok;
     const int gqa = n_q_heads / n_kv_heads;
     const int kvh = qh / gqa;
     const int kv_stride = n_kv_heads * head_dim;
-
-    // Only the first query head in each KV group writes K/V into cache
-    if (qh % gqa == 0) {
-        half* k_dst = k_cache + static_cast<int64_t>(pos) * kv_stride + kvh * head_dim;
-        half* v_dst = v_cache + static_cast<int64_t>(pos) * kv_stride + kvh * head_dim;
-        const half* k_src = k_new + kvh * head_dim;
-        const half* v_src = v_new + kvh * head_dim;
-        for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
-            k_dst[d] = k_src[d];
-            v_dst[d] = v_src[d];
-        }
-    }
-    __syncthreads();
+    const int q_stride = n_q_heads * head_dim;
 
     __shared__ float q_s[256];
     __shared__ float acc_s[256];
     __shared__ float red_s[32];
-    __shared__ float stats_s[3]; // [m, l, alpha_or_p]
+    __shared__ float stats_s[3];
 
-    const half* q_ptr = q + qh * head_dim;
+    const half* q_ptr = q + static_cast<int64_t>(tok) * q_stride + qh * head_dim;
     for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
         q_s[d] = __half2float(q_ptr[d]) * scale;
         acc_s[d] = 0.0f;
     }
     if (threadIdx.x == 0) {
-        stats_s[0] = -1e30f; // running max m
-        stats_s[1] = 0.0f;   // running sum l
+        stats_s[0] = -1e30f;
+        stats_s[1] = 0.0f;
     }
     __syncthreads();
 
@@ -252,7 +304,7 @@ __global__ void gqa_decode_attention_kernel(
 
         float dot = 0.0f;
         for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
-            dot += q_s[d] * __half2float(kt[d]);
+            dot = fmaf(q_s[d], __half2float(kt[d]), dot);
         }
         dot = warp_reduce_sum(dot);
         if (lane == 0) red_s[wid] = dot;
@@ -277,13 +329,13 @@ __global__ void gqa_decode_attention_kernel(
         float alpha = stats_s[2];
         float p = red_s[0];
         for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
-            acc_s[d] = acc_s[d] * alpha + p * __half2float(vt[d]);
+            acc_s[d] = fmaf(p, __half2float(vt[d]), acc_s[d] * alpha);
         }
         __syncthreads();
     }
 
     float inv_l = 1.0f / stats_s[1];
-    half* o_ptr = out + qh * head_dim;
+    half* o_ptr = out + static_cast<int64_t>(tok) * q_stride + qh * head_dim;
     for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
         o_ptr[d] = __float2half_rn(acc_s[d] * inv_l);
     }
@@ -350,7 +402,13 @@ void launch_rmsnorm(const half* x, const half* weight, half* out, int rows, int 
 }
 
 void launch_qk_rmsnorm_rope_inplace(half* x, const half* norm_weight, int n_heads, int head_dim, int pos, float eps, float rope_theta, cudaStream_t stream) {
-    qk_rmsnorm_rope_kernel<<<n_heads, 128, 0, stream>>>(x, norm_weight, head_dim, pos, eps, rope_theta);
+    dim3 grid(n_heads, 1);
+    qk_rmsnorm_rope_batched_kernel<<<grid, 128, 0, stream>>>(x, norm_weight, n_heads, head_dim, pos, eps, rope_theta);
+}
+
+void launch_qk_rmsnorm_rope_batched_inplace(half* x, const half* norm_weight, int n_tokens, int n_heads, int head_dim, int start_pos, float eps, float rope_theta, cudaStream_t stream) {
+    dim3 grid(n_heads, n_tokens);
+    qk_rmsnorm_rope_batched_kernel<<<grid, 128, 0, stream>>>(x, norm_weight, n_heads, head_dim, start_pos, eps, rope_theta);
 }
 
 void launch_swiglu(const half* gate, const half* up, half* out, int64_t n, cudaStream_t stream) {
@@ -366,9 +424,18 @@ void launch_residual_add_inplace(half* x, const half* y, int64_t n, cudaStream_t
 }
 
 void launch_gemv_fp16_warp(const half* W, const half* x, half* y, int out_dim, int in_dim, cudaStream_t stream) {
-    constexpr int warps_per_block = 4;
-    int blocks = (out_dim + warps_per_block - 1) / warps_per_block;
-    gemv_fp16_warp_kernel<<<blocks, warps_per_block * WARP_SIZE, 0, stream>>>(W, x, y, out_dim, in_dim);
+    const bool vec8_ok = ((in_dim & 7) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(W) & 15) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(x) & 15) == 0);
+    if (vec8_ok) {
+        constexpr int warps_per_block = 8;
+        int blocks = (out_dim + warps_per_block - 1) / warps_per_block;
+        gemv_fp16_vec8_kernel<<<blocks, warps_per_block * WARP_SIZE, 0, stream>>>(W, x, y, out_dim, in_dim);
+    } else {
+        constexpr int warps_per_block = 4;
+        int blocks = (out_dim + warps_per_block - 1) / warps_per_block;
+        gemv_fp16_warp_kernel<<<blocks, warps_per_block * WARP_SIZE, 0, stream>>>(W, x, y, out_dim, in_dim);
+    }
 }
 
 void launch_gqa_decode_attention(
@@ -376,8 +443,29 @@ void launch_gqa_decode_attention(
     half* k_cache, half* v_cache, half* out,
     int n_q_heads, int n_kv_heads, int head_dim, int pos, float scale, cudaStream_t stream
 ) {
-    gqa_decode_attention_kernel<<<n_q_heads, 128, 0, stream>>>(
-        q, k_new, v_new, k_cache, v_cache, out, n_q_heads, n_kv_heads, head_dim, pos, scale
+    const int kv_stride = n_kv_heads * head_dim;
+    int threads = 256;
+    int blocks = (kv_stride + threads - 1) / threads;
+    store_kv_batched_kernel<<<blocks, threads, 0, stream>>>(k_new, v_new, k_cache, v_cache, 1, kv_stride, pos);
+    dim3 grid(n_q_heads, 1);
+    gqa_causal_attention_kernel<<<grid, 128, 0, stream>>>(
+        q, k_cache, v_cache, out, n_q_heads, n_kv_heads, head_dim, pos, scale
+    );
+}
+
+void launch_gqa_prefill_attention(
+    const half* q, const half* k_new, const half* v_new,
+    half* k_cache, half* v_cache, half* out,
+    int n_tokens, int n_q_heads, int n_kv_heads, int head_dim, int start_pos, float scale, cudaStream_t stream
+) {
+    const int kv_stride = n_kv_heads * head_dim;
+    int64_t total = static_cast<int64_t>(n_tokens) * kv_stride;
+    int threads = 256;
+    int blocks = static_cast<int>((total + threads - 1) / threads);
+    store_kv_batched_kernel<<<blocks, threads, 0, stream>>>(k_new, v_new, k_cache, v_cache, n_tokens, kv_stride, start_pos);
+    dim3 grid(n_q_heads, n_tokens);
+    gqa_causal_attention_kernel<<<grid, 128, 0, stream>>>(
+        q, k_cache, v_cache, out, n_q_heads, n_kv_heads, head_dim, start_pos, scale
     );
 }
 
