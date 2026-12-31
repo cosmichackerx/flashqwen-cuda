@@ -20,30 +20,21 @@ namespace {
 bool extract_int(const std::string& json, const std::string& key, int& out) {
     std::regex re("\"" + key + "\"\\s*:\\s*(-?\\d+)");
     std::smatch m;
-    if (std::regex_search(json, m, re)) {
-        out = std::stoi(m[1].str());
-        return true;
-    }
+    if (std::regex_search(json, m, re)) { out = std::stoi(m[1].str()); return true; }
     return false;
 }
 
 bool extract_float(const std::string& json, const std::string& key, float& out) {
     std::regex re("\"" + key + "\"\\s*:\\s*(-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)");
     std::smatch m;
-    if (std::regex_search(json, m, re)) {
-        out = std::stof(m[1].str());
-        return true;
-    }
+    if (std::regex_search(json, m, re)) { out = std::stof(m[1].str()); return true; }
     return false;
 }
 
 bool extract_bool(const std::string& json, const std::string& key, bool& out) {
     std::regex re("\"" + key + "\"\\s*:\\s*(true|false)");
     std::smatch m;
-    if (std::regex_search(json, m, re)) {
-        out = (m[1].str() == "true");
-        return true;
-    }
+    if (std::regex_search(json, m, re)) { out = (m[1].str() == "true"); return true; }
     return false;
 }
 
@@ -116,7 +107,7 @@ struct LayerWeights {
 class Qwen3Engine {
 public:
     Qwen3Engine(const Qwen3Config& cfg, const std::string& safetensors_path)
-        : cfg_(cfg), weights_bytes_(0) {
+        : cfg_(cfg), decode_weight_bytes_(0) {
         CUDA_CHECK(cudaStreamCreate(&stream_));
         CUBLAS_CHECK(cublasCreate(&cublas_));
         CUBLAS_CHECK(cublasSetStream(cublas_, stream_));
@@ -150,7 +141,6 @@ public:
         }
         CUDA_CHECK(cudaStreamSynchronize(stream_));
 
-        // Account exact FP16 bytes read per decode step (unique weights!)
         const int64_t h = cfg_.hidden_size;
         const int64_t qd = cfg_.q_dim();
         const int64_t kvd = cfg_.kv_dim();
@@ -168,18 +158,19 @@ public:
             CUDA_CHECK(cudaMalloc(&v_caches_[i], kv_layer_elems * sizeof(half)));
         }
 
-        // Scratch activation buffers (single-token decode)
-        CUDA_CHECK(cudaMalloc(&d_tok_, sizeof(int)));
+        // Allocate reusable buffers sized for single-token decode (and prefill up to max_prefill_)
+        max_prefill_ = cfg_.max_seq_len;
+        CUDA_CHECK(cudaMalloc(&d_toks_, static_cast<size_t>(max_prefill_) * sizeof(int)));
         CUDA_CHECK(cudaMalloc(&d_next_tok_, sizeof(int)));
-        CUDA_CHECK(cudaMalloc(&d_x_, h * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_xb_, h * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_q_, qd * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_k_, kvd * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_v_, kvd * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_attn_, qd * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_gate_, inter * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_up_, inter * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_act_, inter * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_x_, static_cast<size_t>(max_prefill_) * h * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_xb_, static_cast<size_t>(max_prefill_) * h * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_q_, static_cast<size_t>(max_prefill_) * qd * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_k_, static_cast<size_t>(max_prefill_) * kvd * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_v_, static_cast<size_t>(max_prefill_) * kvd * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_attn_, static_cast<size_t>(max_prefill_) * qd * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_gate_, static_cast<size_t>(max_prefill_) * inter * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_up_, static_cast<size_t>(max_prefill_) * inter * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_act_, static_cast<size_t>(max_prefill_) * inter * sizeof(half)));
         CUDA_CHECK(cudaMalloc(&d_logits_, static_cast<size_t>(cfg_.vocab_size) * sizeof(half)));
 
         auto t1 = std::chrono::steady_clock::now();
@@ -196,7 +187,7 @@ public:
         }
         if (lm_head_ && lm_head_ != embed_tokens_) cudaFree(lm_head_);
         cudaFree(embed_tokens_); cudaFree(final_norm_);
-        cudaFree(d_tok_); cudaFree(d_next_tok_); cudaFree(d_x_); cudaFree(d_xb_);
+        cudaFree(d_toks_); cudaFree(d_next_tok_); cudaFree(d_x_); cudaFree(d_xb_);
         cudaFree(d_q_); cudaFree(d_k_); cudaFree(d_v_); cudaFree(d_attn_);
         cudaFree(d_gate_); cudaFree(d_up_); cudaFree(d_act_); cudaFree(d_logits_);
         cublasDestroy(cublas_);
@@ -206,11 +197,74 @@ public:
     double load_ms() const { return load_ms_; }
     int64_t decode_weight_bytes() const { return decode_weight_bytes_; }
 
-    /// Runs a single token forward pass at KV cache position `pos`, writing logits to `d_logits_`.
-    /// When `use_cublas` is false, uses our custom vectorized warp-reduced half2 GEMV kernel.
+    /// Batched cuBLAS Tensor-Core prefill for `n_tokens` starting at KV position `start_pos`.
+    /// Reads every weight matrix ONCE instead of `n_tokens` times, writing logits for the LAST token.
+    void forward_prefill(const int* token_ids, int n_tokens, int start_pos) {
+        CUDA_CHECK(cudaMemcpyAsync(d_toks_, token_ids, static_cast<size_t>(n_tokens) * sizeof(int), cudaMemcpyHostToDevice, stream_));
+        launch_embedding_lookup(embed_tokens_, d_toks_, d_x_, n_tokens, cfg_.hidden_size, stream_);
+
+        const int h = cfg_.hidden_size;
+        const int qd = cfg_.q_dim();
+        const int kvd = cfg_.kv_dim();
+        const int inter = cfg_.intermediate_size;
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg_.head_dim));
+        const float alpha = 1.0f;
+        const float beta = 0.0f;
+
+        // Row-major Y[T, out] = X[T, in] @ W[out, in]^T
+        // In col-major view: Y_cm[out, T] = W_cm[in, out]^T @ X_cm[in, T]
+        auto matmul = [&](const half* W, const half* X, half* Y, int out_dim, int in_dim, int T) {
+            CUBLAS_CHECK(cublasGemmEx(
+                cublas_, CUBLAS_OP_T, CUBLAS_OP_N,
+                out_dim, T, in_dim,
+                &alpha,
+                W, CUDA_R_16F, in_dim,
+                X, CUDA_R_16F, in_dim,
+                &beta,
+                Y, CUDA_R_16F, out_dim,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT
+            ));
+        };
+
+        for (int i = 0; i < cfg_.num_hidden_layers; ++i) {
+            const LayerWeights& lw = layers_[i];
+
+            launch_rmsnorm(d_x_, lw.input_ln, d_xb_, n_tokens, h, cfg_.rms_norm_eps, stream_);
+            matmul(lw.q_proj, d_xb_, d_q_, qd, h, n_tokens);
+            matmul(lw.k_proj, d_xb_, d_k_, kvd, h, n_tokens);
+            matmul(lw.v_proj, d_xb_, d_v_, kvd, h, n_tokens);
+
+            launch_qk_rmsnorm_rope_batched_inplace(d_q_, lw.q_norm, n_tokens, cfg_.num_attention_heads, cfg_.head_dim, start_pos, cfg_.rms_norm_eps, cfg_.rope_theta, stream_);
+            launch_qk_rmsnorm_rope_batched_inplace(d_k_, lw.k_norm, n_tokens, cfg_.num_key_value_heads, cfg_.head_dim, start_pos, cfg_.rms_norm_eps, cfg_.rope_theta, stream_);
+
+            launch_gqa_prefill_attention(
+                d_q_, d_k_, d_v_,
+                k_caches_[i], v_caches_[i], d_attn_,
+                n_tokens, cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
+                start_pos, attn_scale, stream_
+            );
+
+            matmul(lw.o_proj, d_attn_, d_xb_, h, qd, n_tokens);
+            launch_residual_add_inplace(d_x_, d_xb_, static_cast<int64_t>(n_tokens) * h, stream_);
+
+            launch_rmsnorm(d_x_, lw.post_ln, d_xb_, n_tokens, h, cfg_.rms_norm_eps, stream_);
+            matmul(lw.gate_proj, d_xb_, d_gate_, inter, h, n_tokens);
+            matmul(lw.up_proj, d_xb_, d_up_, inter, h, n_tokens);
+            launch_swiglu(d_gate_, d_up_, d_act_, static_cast<int64_t>(n_tokens) * inter, stream_);
+            matmul(lw.down_proj, d_act_, d_xb_, h, inter, n_tokens);
+            launch_residual_add_inplace(d_x_, d_xb_, static_cast<int64_t>(n_tokens) * h, stream_);
+        }
+
+        // Only compute final RMSNorm + lm_head logits for the LAST prompt token!
+        const half* last_x = d_x_ + static_cast<int64_t>(n_tokens - 1) * h;
+        launch_rmsnorm(last_x, final_norm_, d_xb_, 1, h, cfg_.rms_norm_eps, stream_);
+        matmul(lm_head_, d_xb_, d_logits_, cfg_.vocab_size, h, 1);
+    }
+
+    /// Single-token autoregressive decode at KV position `pos`.
     void forward_token(int token_id, int pos, bool use_cublas) {
-        CUDA_CHECK(cudaMemcpyAsync(d_tok_, &token_id, sizeof(int), cudaMemcpyHostToDevice, stream_));
-        launch_embedding_lookup(embed_tokens_, d_tok_, d_x_, 1, cfg_.hidden_size, stream_);
+        CUDA_CHECK(cudaMemcpyAsync(d_toks_, &token_id, sizeof(int), cudaMemcpyHostToDevice, stream_));
+        launch_embedding_lookup(embed_tokens_, d_toks_, d_x_, 1, cfg_.hidden_size, stream_);
 
         const int h = cfg_.hidden_size;
         const int qd = cfg_.q_dim();
@@ -222,8 +276,6 @@ public:
             if (use_cublas) {
                 const float alpha = 1.0f;
                 const float beta = 0.0f;
-                // W is row-major [out_dim, in_dim] == col-major [in_dim, out_dim]
-                // y = W @ x  <=>  y = op(T)(W_cm) @ x
                 CUBLAS_CHECK(cublasGemmEx(
                     cublas_, CUBLAS_OP_T, CUBLAS_OP_N,
                     out_dim, 1, in_dim,
@@ -293,8 +345,8 @@ public:
 
 private:
     Qwen3Config cfg_;
-    size_t weights_bytes_;
-    int64_t decode_weight_bytes_ = 0;
+    int64_t decode_weight_bytes_;
+    int max_prefill_ = 512;
     double load_ms_ = 0.0;
 
     cudaStream_t stream_ = nullptr;
@@ -307,7 +359,7 @@ private:
     std::vector<half*> k_caches_;
     std::vector<half*> v_caches_;
 
-    int* d_tok_ = nullptr;
+    int* d_toks_ = nullptr;
     int* d_next_tok_ = nullptr;
     half* d_x_ = nullptr;
     half* d_xb_ = nullptr;
@@ -321,10 +373,7 @@ private:
     half* d_logits_ = nullptr;
 };
 
-// Simple C-style bridge for main.cpp (avoids exposing CUDA headers in pure C++ main)
-struct EngineHandle {
-    Qwen3Engine* ptr;
-};
+struct EngineHandle { Qwen3Engine* ptr; };
 
 extern "C" EngineHandle* fq_create(const char* config_path, const char* safetensors_path, int max_seq_len) {
     Qwen3Config cfg;
@@ -346,6 +395,9 @@ extern "C" void fq_destroy(EngineHandle* h) {
 
 extern "C" double fq_load_ms(EngineHandle* h) { return h->ptr->load_ms(); }
 extern "C" int64_t fq_decode_weight_bytes(EngineHandle* h) { return h->ptr->decode_weight_bytes(); }
+extern "C" void fq_forward_prefill(EngineHandle* h, const int* token_ids, int n_tokens, int start_pos) {
+    h->ptr->forward_prefill(token_ids, n_tokens, start_pos);
+}
 extern "C" void fq_forward_token(EngineHandle* h, int token_id, int pos, int use_cublas) {
     h->ptr->forward_token(token_id, pos, use_cublas != 0);
 }
