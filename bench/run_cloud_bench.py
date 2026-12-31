@@ -1,14 +1,11 @@
 """
-FlashQwen-CUDA — Reproducible Cloud Benchmark & Numerical Parity Harness (Colab T4).
+FlashQwen-CUDA v1.2 — Reproducible Cloud Benchmark & Parity Harness (Colab T4).
 
-Compares on identical GPU hardware & greedy prompt:
+Compares on identical Tesla T4 hardware & greedy prompt:
   1. PyTorch + Hugging Face `transformers` (FP16)
-  2. `flashqwen` C++20/CUDA — Custom vectorized `half2` warp-reduced GEMV + fused kernels
-  3. `flashqwen --use-cublas` C++20/CUDA — cuBLAS `cublasGemmEx` FP16 + fused kernels
-
-Verifies logit cosine similarity & token-by-token greedy parity, measures cold load,
-TTFT, decode tok/s, achieved HBM bandwidth (GB/s vs T4 320 GB/s peak), VRAM, and
-stripped binary size — writes `benchmarks/t4_results.json`.
+  2. `flashqwen --quant fp16` (batched cuBLAS prefill + 4-warp half2 GEMV)
+  3. `flashqwen --quant fp16 --use-cublas` (batched cuBLAS prefill + cuBLAS GemmEx)
+  4. `flashqwen --quant w4a16` (fused INT4 group-wise W4A16 dequant-GEMV, ~3.56x smaller!)
 """
 import json
 import os
@@ -18,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from huggingface_hub import HfApi, snapshot_download
+from huggingface_hub import snapshot_download
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 MODEL_ID = os.environ.get("FQ_MODEL_ID", "cosmichackerx/qwen3-1.7b-codereason")
@@ -40,17 +37,15 @@ def run_cmd(cmd, cwd=None):
         raise RuntimeError(f"Command failed ({res.returncode}): {cmd}")
     return res.stdout
 
-# 1. Configure, build & run CUDA kernel numerical parity unit tests
-print("\n=== [1/4] Building flashqwen-cuda (C++20 + CUDA sm_75) & running CTest ===")
+print("\n=== [1/4] Building flashqwen-cuda v1.2 (C++20 + CUDA sm_75) & running CTest ===")
 run_cmd(["cmake", "-B", str(BUILD_DIR), "-S", str(REPO_DIR), "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_CUDA_ARCHITECTURES=75"])
 run_cmd(["cmake", "--build", str(BUILD_DIR), "-j4"])
-test_out = run_cmd(["ctest", "--test-dir", str(BUILD_DIR), "--output-on-failure"])
+run_cmd(["ctest", "--test-dir", str(BUILD_DIR), "--output-on-failure"])
 
 bin_path = BUILD_DIR / "flashqwen"
 bin_size_kb = round(bin_path.stat().st_size / 1024.0, 1)
 print(f"Compiled binary size: {bin_size_kb:.1f} KB ({bin_size_kb/1024.0:.2f} MB)")
 
-# 2. Download target Qwen3 model (config.json + model.safetensors + tokenizer)
 print(f"\n=== [2/4] Downloading {MODEL_ID} ===")
 snapshot_download(
     repo_id=MODEL_ID,
@@ -58,15 +53,11 @@ snapshot_download(
     allow_patterns=["config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "vocab.json", "merges.txt", "added_tokens.json", "chat_template.jinja"],
 )
 
-# 3. PyTorch / HF transformers FP16 baseline + reference logits
 print("\n=== [3/4] Running PyTorch / HF transformers FP16 baseline ===")
 tokenizer = AutoTokenizer.from_pretrained(str(MODEL_DIR))
 messages = [{"role": "user", "content": PROMPT_TEXT}]
 prompt_enc = tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True)
-if isinstance(prompt_enc, dict) or hasattr(prompt_enc, "keys"):
-    prompt_ids = list(prompt_enc["input_ids"])
-else:
-    prompt_ids = list(prompt_enc)
+prompt_ids = list(prompt_enc["input_ids"]) if (isinstance(prompt_enc, dict) or hasattr(prompt_enc, "keys")) else list(prompt_enc)
 if prompt_ids and isinstance(prompt_ids[0], (list, tuple)):
     prompt_ids = list(prompt_ids[0])
 prompt_ids = [int(x) for x in prompt_ids]
@@ -76,7 +67,7 @@ print(f"Prompt tokens ({len(prompt_ids)}): {prompt_ids[:12]}...")
 torch.cuda.empty_cache()
 torch.cuda.reset_peak_memory_stats()
 t_load0 = time.perf_counter()
-pt_model = AutoModelForCausalLM.from_pretrained(str(MODEL_DIR), torch_dtype=torch.float16, device_map="cuda")
+pt_model = AutoModelForCausalLM.from_pretrained(str(MODEL_DIR), dtype=torch.float16, device_map="cuda")
 pt_model.eval()
 torch.cuda.synchronize()
 pt_load_ms = (time.perf_counter() - t_load0) * 1000.0
@@ -84,11 +75,8 @@ pt_vram_mb = torch.cuda.max_memory_allocated() / (1024.0 ** 2)
 
 inp = torch.tensor([prompt_ids], dtype=torch.long, device="cuda")
 with torch.inference_mode():
-    # Warmup
     _ = pt_model(inp)
     torch.cuda.synchronize()
-
-    # Exact prompt reference logits
     t_pf0 = time.perf_counter()
     out_pf = pt_model(inp, use_cache=True)
     pt_logits = out_pf.logits[0, -1].float().cpu().numpy()
@@ -110,14 +98,16 @@ with torch.inference_mode():
 
 pt_tok_s = (len(pt_gen) - 1) / (pt_dec_ms / 1000.0)
 print(f"PyTorch FP16 | load={pt_load_ms:.1f} ms | VRAM={pt_vram_mb:.1f} MB | TTFT={pt_ttft_ms:.2f} ms | decode={pt_tok_s:.2f} tok/s")
-
 del pt_model
 torch.cuda.empty_cache()
 
-# 4. Run flashqwen (custom half2 warp-GEMV + cuBLAS GemmEx)
-print("\n=== [4/4] Running flashqwen-cuda (zero-Python binary) ===")
+print("\n=== [4/4] Running flashqwen-cuda v1.2 (FP16 vs cuBLAS vs W4A16 INT4) ===")
 results = {}
-for mode, extra in (("custom_warp_gemv", []), ("cublas_fp16", ["--use-cublas"])):
+for mode, extra in (
+    ("fp16_half2_warp", ["--quant", "fp16"]),
+    ("fp16_cublas", ["--quant", "fp16", "--use-cublas"]),
+    ("w4a16_int4_gemv", ["--quant", "w4a16"]),
+):
     jpath = Path(f"/content/fq_{mode}.json")
     lpath = Path(f"/content/fq_{mode}.logits.bin")
     run_cmd([
@@ -144,22 +134,23 @@ for mode, extra in (("custom_warp_gemv", []), ("cublas_fp16", ["--use-cublas"]))
     data["top1_token_match"] = top1_match
     data["exact_greedy_prefix_tokens"] = exact_prefix
     data["speedup_vs_pytorch"] = round(data["tok_per_s"] / pt_tok_s, 2) if pt_tok_s > 0 else 0.0
+    data["ttft_speedup_vs_pytorch"] = round(pt_ttft_ms / data["ttft_ms"], 2) if data["ttft_ms"] > 0 else 0.0
     data["t4_peak_bw_pct"] = round((data["effective_bw_gb_s"] / T4_PEAK_BW_GB_S) * 100.0, 1)
     results[mode] = data
-    print(f"  {mode:18s} | tok/s={data['tok_per_s']:.2f} ({data['speedup_vs_pytorch']:.2f}x) | BW={data['effective_bw_gb_s']:.1f} GB/s ({data['t4_peak_bw_pct']}%) | cos={cos_sim:.6f} | top1={top1_match} | prefix={exact_prefix}/{MAX_NEW_TOKENS}")
+    print(f"  {mode:18s} | TTFT={data['ttft_ms']:6.2f} ms ({data['ttft_speedup_vs_pytorch']:.2f}x) | tok/s={data['tok_per_s']:6.2f} ({data['speedup_vs_pytorch']:.2f}x) | BW={data['effective_bw_gb_s']:5.1f} GB/s ({data['t4_peak_bw_pct']}%) | VRAM={data['vram_used_mb']:.0f} MB | cos={cos_sim:.6f} | top1={top1_match} | prefix={exact_prefix}/{MAX_NEW_TOKENS}")
 
-# Print sample decoded output from flashqwen custom kernel
-sample_text = tokenizer.decode(results["custom_warp_gemv"]["generated_ids"], skip_special_tokens=True)
-print(f"\n=== Sample Decoded Output (flashqwen custom half2 warp-GEMV) ===\n{sample_text}")
+print("\n=== Sample Decoded Output (W4A16 INT4) ===")
+print(tokenizer.decode(results["w4a16_int4_gemv"]["generated_ids"], skip_special_tokens=True))
 
 summary = {
+    "version": "1.2.0",
     "model_id": MODEL_ID,
     "prompt": PROMPT_TEXT,
     "prompt_tokens": len(prompt_ids),
     "max_new_tokens": MAX_NEW_TOKENS,
     "binary_size_kb": bin_size_kb,
-    "gpu": results["custom_warp_gemv"]["gpu"],
-    "sm": results["custom_warp_gemv"]["sm"],
+    "gpu": results["w4a16_int4_gemv"]["gpu"],
+    "sm": results["w4a16_int4_gemv"]["sm"],
     "t4_peak_bw_gb_s": T4_PEAK_BW_GB_S,
     "pytorch_fp16": {
         "load_ms": round(pt_load_ms, 1),
@@ -167,32 +158,12 @@ summary = {
         "ttft_ms": round(pt_ttft_ms, 2),
         "decode_ms": round(pt_dec_ms, 2),
         "tok_per_s": round(pt_tok_s, 2),
-        "generated_ids": pt_gen,
     },
-    "flashqwen_custom_warp_gemv": results["custom_warp_gemv"],
-    "flashqwen_cublas_fp16": results["cublas_fp16"],
-    "sample_output_decoded": sample_text,
+    "flashqwen_fp16_half2_warp": results["fp16_half2_warp"],
+    "flashqwen_fp16_cublas": results["fp16_cublas"],
+    "flashqwen_w4a16_int4_gemv": results["w4a16_int4_gemv"],
 }
 out_path = REPO_DIR / "benchmarks" / "t4_results.json"
 out_path.parent.mkdir(parents=True, exist_ok=True)
 out_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-print(f"\nSaved full benchmark results to {out_path}")
-
-# Optional push to Hugging Face if HF_TOKEN is configured
-hf_tok = None
-try:
-    from google.colab import userdata
-    hf_tok = userdata.get("HF_TOKEN")
-except Exception:
-    hf_tok = os.environ.get("HF_TOKEN")
-if hf_tok:
-    api = HfApi(token=hf_tok)
-    api.create_repo(repo_id="cosmichackerx/flashqwen-cuda", repo_type="model", exist_ok=True)
-    api.upload_file(
-        path_or_fileobj=str(out_path),
-        path_in_repo="benchmarks/t4_results.json",
-        repo_id="cosmichackerx/flashqwen-cuda",
-        repo_type="model",
-        commit_message="Upload measured Colab T4 benchmark & PyTorch parity results",
-    )
-    print("Uploaded benchmarks/t4_results.json to https://huggingface.co/cosmichackerx/flashqwen-cuda")
+print(f"\nSaved full v1.2 benchmark results to {out_path}")
