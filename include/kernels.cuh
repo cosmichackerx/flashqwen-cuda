@@ -34,14 +34,26 @@ void launch_rmsnorm(
     cudaStream_t stream = nullptr
 );
 
-/// Fused Qwen3 per-head QK-RMSNorm + NeoX half-split RoPE applied in-place to Q/K.
-/// x shape: [n_heads, head_dim]
+/// Fused Qwen3 per-head QK-RMSNorm + NeoX half-split RoPE applied in-place.
+/// x shape: [n_tokens, n_heads, head_dim]; position of token t is `start_pos + t`.
 void launch_qk_rmsnorm_rope_inplace(
     half* x,
     const half* norm_weight,
     int n_heads,
     int head_dim,
     int pos,
+    float eps,
+    float rope_theta,
+    cudaStream_t stream = nullptr
+);
+
+void launch_qk_rmsnorm_rope_batched_inplace(
+    half* x,
+    const half* norm_weight,
+    int n_tokens,
+    int n_heads,
+    int head_dim,
+    int start_pos,
     float eps,
     float rope_theta,
     cudaStream_t stream = nullptr
@@ -55,7 +67,7 @@ void launch_residual_add_inplace(half* x, const half* y, int64_t n, cudaStream_t
 
 /// Memory-bandwidth-optimized FP16 GEMV for decode step (M=1):
 /// y[out_dim] = W[out_dim, in_dim] @ x[in_dim]
-/// Uses vectorized half2 loads + warp shuffle reductions.
+/// Uses 128-bit float4 vectorized loads (8 FP16/load) + warp shuffle reductions.
 void launch_gemv_fp16_warp(
     const half* W,
     const half* x,
@@ -66,7 +78,6 @@ void launch_gemv_fp16_warp(
 );
 
 /// Fused single-pass causal GQA attention for decode step (1 query token at `pos`).
-/// Writes K/V into contiguous cache [max_seq_len, n_kv_heads, head_dim] and attends 0..pos.
 void launch_gqa_decode_attention(
     const half* q,             // [n_q_heads, head_dim]
     const half* k_new,         // [n_kv_heads, head_dim]
@@ -78,6 +89,25 @@ void launch_gqa_decode_attention(
     int n_kv_heads,
     int head_dim,
     int pos,
+    float scale,
+    cudaStream_t stream = nullptr
+);
+
+/// Fused batched causal GQA prefill attention:
+/// Stores K/V [n_tokens, n_kv_heads, head_dim] into cache at [start_pos..start_pos+n_tokens-1]
+/// and computes causal attention for every (token, q_head) pair using online FP32 softmax.
+void launch_gqa_prefill_attention(
+    const half* q,             // [n_tokens, n_q_heads, head_dim]
+    const half* k_new,         // [n_tokens, n_kv_heads, head_dim]
+    const half* v_new,         // [n_tokens, n_kv_heads, head_dim]
+    half* k_cache,             // [max_seq_len, n_kv_heads, head_dim]
+    half* v_cache,             // [max_seq_len, n_kv_heads, head_dim]
+    half* out,                 // [n_tokens, n_q_heads, head_dim]
+    int n_tokens,
+    int n_q_heads,
+    int n_kv_heads,
+    int head_dim,
+    int start_pos,
     float scale,
     cudaStream_t stream = nullptr
 );
