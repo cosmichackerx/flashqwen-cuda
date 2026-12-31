@@ -39,7 +39,7 @@ bool extract_bool(const std::string& json, const std::string& key, bool& out) {
     return false;
 }
 
-half* upload_as_fp16(const SafeTensorsFile& sf, const std::string& name, cudaStream_t stream) {
+half* upload_as_fp16(const SafeTensorsSet& sf, const std::string& name, cudaStream_t stream) {
     const TensorInfo& ti = sf.info(name);
     const uint64_t n = ti.numel();
     half* d_fp16 = nullptr;
@@ -82,7 +82,7 @@ struct WeightMat {
     }
 };
 
-WeightMat upload_linear(const SafeTensorsFile& sf, const std::string& name, int out_dim, int in_dim, bool w4a16, cudaStream_t stream) {
+WeightMat upload_linear(const SafeTensorsSet& sf, const std::string& name, int out_dim, int in_dim, bool w4a16, cudaStream_t stream) {
     WeightMat wm;
     wm.out_dim = out_dim;
     wm.in_dim = in_dim;
@@ -142,7 +142,7 @@ public:
         CUBLAS_CHECK(cublasSetStream(cublas_, stream_));
 
         auto t0 = std::chrono::steady_clock::now();
-        SafeTensorsFile sf(safetensors_path);
+        SafeTensorsSet sf(safetensors_path);
 
         const int h = cfg_.hidden_size;
         const int qd = cfg_.q_dim();
