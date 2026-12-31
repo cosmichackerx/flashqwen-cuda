@@ -139,11 +139,47 @@ for mode, extra in (
     results[mode] = data
     print(f"  {mode:18s} | TTFT={data['ttft_ms']:6.2f} ms ({data['ttft_speedup_vs_pytorch']:.2f}x) | tok/s={data['tok_per_s']:6.2f} ({data['speedup_vs_pytorch']:.2f}x) | BW={data['effective_bw_gb_s']:5.1f} GB/s ({data['t4_peak_bw_pct']}%) | VRAM={data['vram_used_mb']:.0f} MB | cos={cos_sim:.6f} | top1={top1_match} | prefix={exact_prefix}/{MAX_NEW_TOKENS}")
 
-print("\n=== Sample Decoded Output (W4A16 INT4) ===")
+print("\n=== Sample Decoded Output (1.7B W4A16 INT4 uint4) ===")
 print(tokenizer.decode(results["w4a16_int4_gemv"]["generated_ids"], skip_special_tokens=True))
 
+# 5. Multi-Model 2-Shard Proof: Qwen3-4B CyberSec Defender (8.05 GB FP16 -> ~2.3 GB W4A16!)
+q4b_summary = None
+if os.environ.get("FQ_RUN_4B", "1") == "1":
+    print("\n=== [5/5] Multi-Model 2-Shard Proof: cosmichackerx/qwen3-4b-cybersec-defender (W4A16) ===")
+    m4_dir = Path("/content/qwen3-4b-cybersec")
+    snapshot_download(
+        repo_id="cosmichackerx/qwen3-4b-cybersec-defender",
+        local_dir=str(m4_dir),
+        allow_patterns=["config.json", "model-*.safetensors", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "chat_template.jinja"],
+    )
+    tok4 = AutoTokenizer.from_pretrained(str(m4_dir))
+    p4_enc = tok4.apply_chat_template(
+        [
+            {"role": "system", "content": "You are CyberSec Defender, a defensive AppSec engineer."},
+            {"role": "user", "content": "Fix this SQL injection: cursor.execute(f\"SELECT * FROM users WHERE email = '{email}'\")"},
+        ],
+        tokenize=True, add_generation_prompt=True,
+    )
+    p4_ids = list(p4_enc["input_ids"]) if (isinstance(p4_enc, dict) or hasattr(p4_enc, "keys")) else list(p4_enc)
+    if p4_ids and isinstance(p4_ids[0], (list, tuple)):
+        p4_ids = list(p4_ids[0])
+    p4_ids = [int(x) for x in p4_ids]
+    p4_csv = ",".join(str(x) for x in p4_ids)
+    j4_path = Path("/content/fq_4b_w4a16.json")
+    run_cmd([
+        str(bin_path), "--model-dir", str(m4_dir), "--quant", "w4a16",
+        "--prompt-ids", p4_csv, "--max-new-tokens", "64", "--max-seq-len", "512",
+        "--json-out", str(j4_path),
+    ])
+    q4b_summary = json.loads(j4_path.read_text())
+    q4b_summary["model_id"] = "cosmichackerx/qwen3-4b-cybersec-defender"
+    q4b_summary["t4_peak_bw_pct"] = round((q4b_summary["effective_bw_gb_s"] / T4_PEAK_BW_GB_S) * 100.0, 1)
+    q4b_summary["sample_output_decoded"] = tok4.decode(q4b_summary["generated_ids"], skip_special_tokens=True)
+    print(f"  4B CyberSec W4A16 | TTFT={q4b_summary['ttft_ms']:.2f} ms | tok/s={q4b_summary['tok_per_s']:.2f} | BW={q4b_summary['effective_bw_gb_s']:.1f} GB/s ({q4b_summary['t4_peak_bw_pct']}%) | VRAM={q4b_summary['vram_used_mb']:.0f} MB")
+    print("  4B Sample:", q4b_summary["sample_output_decoded"][:300])
+
 summary = {
-    "version": "1.2.0",
+    "version": "1.3.0",
     "model_id": MODEL_ID,
     "prompt": PROMPT_TEXT,
     "prompt_tokens": len(prompt_ids),
@@ -161,9 +197,10 @@ summary = {
     },
     "flashqwen_fp16_half2_warp": results["fp16_half2_warp"],
     "flashqwen_fp16_cublas": results["fp16_cublas"],
-    "flashqwen_w4a16_int4_gemv": results["w4a16_int4_gemv"],
+    "flashqwen_w4a16_int4_uint4": results["w4a16_int4_gemv"],
+    "qwen3_4b_cybersec_w4a16": q4b_summary,
 }
 out_path = REPO_DIR / "benchmarks" / "t4_results.json"
 out_path.parent.mkdir(parents=True, exist_ok=True)
 out_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-print(f"\nSaved full v1.2 benchmark results to {out_path}")
+print(f"\nSaved full v1.3 benchmark results to {out_path}")
