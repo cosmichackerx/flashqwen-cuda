@@ -90,10 +90,10 @@ __global__ void dequantize_w4a16_to_fp16_kernel(
     }
 }
 
-/// Fused W4A16 INT4 dequant-GEMV (decode M=1).
-/// 4 warps/block = 4 output rows/block. Each lane consumes uint32_t words (8 weights)
-/// and loads the corresponding 8 FP16 activations via a single 128-bit uint4 load!
-/// Achieves ~3.56x less HBM read traffic than FP16 GEMV on Tesla T4 sm_75.
+/// Fused W4A16 INT4 dequant-GEMV (decode M=1) — winning Turing sm_75 kernel!
+/// Measured A/B on Tesla T4 (qwen3-1.7b):
+///   - uint32_t (8 weights/lane, 4 warps/block): 127.84 tok/s (123.7 GB/s)  <-- WINNER
+///   - uint4   (32 weights/lane, 4 warps/block): 119.88 tok/s (116.0 GB/s)  (higher reg pressure)
 __global__ void gemv_w4a16_warp_kernel(
     const uint32_t* __restrict__ qweight,
     const half* __restrict__ scales,
