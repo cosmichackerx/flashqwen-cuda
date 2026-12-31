@@ -54,10 +54,13 @@ flowchart LR
 
 | Kernel | Purpose | Key Optimization |
 |---|---|---|
+| `quantize_fp16_to_w4a16_kernel` | On-GPU symmetric INT4 packing (`group_size=32`) | 8×4-bit nibbles per `uint32_t` + FP16 scale (`4.5 bpw`, `3.56×` smaller than FP16) |
+| `gemv_w4a16_warp_kernel` | Fused `W4A16` INT4 dequant-GEMV (`M=1` decode) | Zero-branch register unpack + `128-bit uint4` activation load -> **`127.84 tok/s` (`6.08×` PyTorch)** |
+| `dequantize_w4a16_to_fp16_kernel` | On-the-fly matrix unpack for batched prefill | Single reusable `24 MB` scratch buffer keeps VRAM under `1.93 GB` |
 | `bf16_to_fp16_kernel` | Convert HF `bfloat16` weights on GPU | Enables native `sm_75` FP16 math (T4 lacks native BF16 Tensor Cores) |
-| `gemv_fp16_warp_kernel` | `M=1` autoregressive decode matvec | Vectorized `half2` loads, 4 warps/block, `__shfl_down_sync` reduction |
-| `qk_rmsnorm_rope_kernel` | Qwen3 per-head QK-Norm + NeoX RoPE | Fuses norm & rotation in shared memory (cuts launches 2× per layer) |
-| `gqa_decode_attention_kernel` | Single-pass causal GQA attention | Online FP32 softmax over KV cache, zero intermediate score HBM round-trip |
+| `gemv_fp16_warp_kernel` | `M=1` FP16 decode matvec | 4-warp `half2` loads, `__shfl_down_sync` -> **`209–213 GB/s` (`~66%` T4 peak)** |
+| `qk_rmsnorm_rope_batched_kernel` | Qwen3 per-head QK-Norm + NeoX RoPE | Fuses norm & rotation in shared memory (decode + batched prefill) |
+| `gqa_causal_attention_kernel` | Single-pass causal GQA attention | Online FP32 softmax over KV cache, zero intermediate score HBM round-trip |
 | `rmsnorm_kernel` | Input / post-attn / final RMSNorm | Block-wide warp-shuffle reduction in FP32 |
 | `swiglu_kernel` | `silu(gate) * up` MLP activation | Fused single-pass memory-bound kernel |
 | `argmax_fp16_kernel` | Greedy token selection | On-device reduction avoids copying `304 KB` logits to host each step |
@@ -65,29 +68,31 @@ flowchart LR
 ## Measured Benchmarks (NVIDIA Tesla T4, `sm_75`)
 
 <!-- BENCHMARKS_START -->
-> Measured on **NVIDIA Tesla T4 (`sm_75`, 320 GB/s peak HBM)** running [`cosmichackerx/qwen3-1.7b-codereason`](https://huggingface.co/cosmichackerx/qwen3-1.7b-codereason) (`25` prompt tokens, `64` greedy output tokens, `max_seq_len=512`, raw JSON in [`benchmarks/t4_results.json`](benchmarks/t4_results.json)). Compiled with `nvcc 13.0`, `CMake 4.5.2`, `GCC 13.3` (**zero C++/CUDA source warnings**).
+> Measured on **NVIDIA Tesla T4 (`sm_75`, 320 GB/s peak HBM)** running [`cosmichackerx/qwen3-1.7b-codereason`](https://huggingface.co/cosmichackerx/qwen3-1.7b-codereason) (`25` prompt tokens, `64` greedy output tokens, `max_seq_len=512`, raw JSON in [`benchmarks/t4_results.json`](benchmarks/t4_results.json)). Compiled with `nvcc 13.0.88`, `CMake 4.5.2`, `GCC 13.3` (**zero C++/CUDA source warnings**).
 
-| Engine / Backend | **TTFT (`25` tok)** | **Decode (`tok/s`)** | Speedup vs PyTorch | Load (`ms`) | Effective HBM BW | Cos Sim | Parity | Size |
-|---|---:|---:|---:|---:|---:|---:|:---:|---:|
-| PyTorch + HF `transformers` (FP16) | `83.76 ms` | `21.66` | `1.00×` | `13,404.2` | — | ref | ref | multi-GB Python |
-| `flashqwen v1.0` *(seq prefill + `half2` GEMV)* | `374.08 ms` | **`61.83`** | **`3.00×`** *(vs 20.60)* | `1,142.8` | **`212.8 GB/s` (`66.5%`)** | `0.999994` | `64 / 64` | **`322.8 KB`** |
-| `flashqwen v1.1 --use-cublas` *(batched prefill)* | **`21.99 ms` (`3.81×`)** | `57.13` | `2.64×` | **`1,096.7` (`12.2×`)** | `196.6 GB/s` (`61.4%`) | **`0.999996`** | **`64 / 64`** | `345.1 KB` |
-| **`flashqwen v1.1` *(batched prefill + `vec8`/`uint4`)*** | **`25.44 ms` (`3.29×`)** | **`60.36`** | **`2.79×`** | `4,114.5`\* | **`207.7 GB/s` (`64.9%`)** | **`0.999996`** | **`64 / 64`** | **`345.1 KB`** |
+| Engine / Backend | **Decode (`tok/s`)** | Speedup vs PyTorch | **TTFT (`25` tok)** | **VRAM (`MB`)** | **Load (`ms`)** | Effective BW | Cos Sim | Top-1 / Prefix |
+|---|---:|---:|---:|---:|---:|---:|---:|:---:|
+| PyTorch + HF `transformers` (FP16) | `21.02` | `1.00×` | `67.87 ms` | `3,282.3` | `14,036.0` | — | ref | ref |
+| `flashqwen v1.2 --quant fp16 --use-cublas` | `56.38` | `2.68×` | **`21.00 ms` (`3.23×`)** | `3,666.9` | **`1,014.2` (`13.8×`)** | `194.0 GB/s` (`60.6%`) | **`0.999996`** | **`64 / 64`** |
+| `flashqwen v1.2 --quant fp16` *(4-warp `half2`)* | `60.74` | `2.89×` | `23.10 ms` (`2.94×`) | `3,666.9` | `3,331.0`\* | **`209.0 GB/s` (`65.3%`)** | **`0.999996`** | **`64 / 64`** |
+| **`flashqwen v1.2 --quant w4a16` *(INT4 fused)*** | **`127.84`** | **`6.08×`** | **`49.56 ms` (`1.37×`)** | **`1,928.9` (`1.70×` less!)** | **`1,235.3` (`11.4×`)** | `123.7 GB/s` (`38.7%`) | `0.930411` | `top1=True` (`1/64`) |
 
-- **v1.1 Wins Every Latency & Throughput Column vs PyTorch FP16:**
-  - **TTFT:** **`25.44 ms` (`3.29×` faster than PyTorch, `14.7×` faster than v1.0's `374.08 ms`!)** — and **`21.99 ms` (`3.81×` faster)** with `--use-cublas`!
-  - **Decode:** Custom `vec8/uint4` warp-GEMV beats `cublasGemmEx` by **`+5.7%`** (`60.36` vs `57.13 tok/s`, **`207.7` vs `196.6 GB/s`**), achieving **`2.79×`** PyTorch FP16 in a **`345.1 KB` (`0.34 MB`)** zero-Python binary with **`0.999996` logit cosine similarity** and **`64/64` exact greedy token match**.
-  - **Honest Engineering Note:** On Tesla T4 (`sm_75`), v1.0's 4-warp `half2` GEMV (`61.83 tok/s`, `66.5%` BW) was slightly faster than v1.1's 8-warp `uint4` kernel (`60.36 tok/s`, `64.9%` BW) due to register pressure / occupancy tradeoffs on Turing. \*First run `4,114.5 ms` includes initial OS cold `mmap` page-in; warm `mmap` load immediately afterward measured `1,096.7 ms` (**`12.2×` faster** than PyTorch's `13.4s`).
+- **`W4A16` INT4 Highlights (`4.5 bpw`, `group_size=32`, on-GPU quantization during load):**
+  - **`127.84 tok/s` (`6.08×` PyTorch FP16)** with **`922.9 MB` weights/step** (down from **`3,281.5 MB` FP16 — `3.56×` smaller!**) inside a **`371.9 KB` (`0.36 MB`)** zero-Python binary.
+  - **`1,928.9 MB` total VRAM** (`1.70×` less than PyTorch FP16), **`49.56 ms` TTFT** (`1.37×` faster than PyTorch), **`1,235.3 ms` load** (`11.4×` faster than PyTorch).
+  - **Honest Engineering Note:** `W4A16` runs at `123.7 GB/s` (`38.7%` of T4 peak), leaving ~**`1.7×` extra headroom** for coalesced `uint4` packed-weight loads (`v1.3` Marlin-style kernel → **`~200+ tok/s`**!). Symmetric RTN INT4 retains `0.995331` weight cosine similarity and `top1_token_match=True` (`0.930411` logit cosine similarity vs FP16), producing coherent `<think>` reasoning (*"Okay, let's see. The user wants me to write an O(1) space Fibonacci function in Python..."*). \*First FP16 run `3,331.0 ms` includes OS cold `mmap` page-in; warm `mmap` load measured `1,014.2 ms` (`13.8×` faster than PyTorch).
 
-### CUDA Kernel Numerical Parity (`ctest`, `0.46s` — 6/6 PASS)
+### CUDA Kernel Numerical Parity (`ctest`, `0.47s` — 8/8 PASS)
 
-| Test | `max_abs_err` vs FP32 CPU Ref | Status |
+| Test | Metric vs FP32 / CPU Ref | Status |
 |---|---:|:---:|
-| `test_rmsnorm` | `0.001490` | PASS |
-| `test_qk_norm_rope` *(batched)* | `0.000941` | PASS |
-| `test_gemv_vec8` *(128-bit `uint4`)* | `0.000119` | PASS |
-| `test_gqa_prefill` *(causal GQA)* | `0.000213` | PASS |
-| `test_swiglu` | `0.003311` | PASS |
+| `test_rmsnorm` | `max_abs_err=0.001490` | PASS |
+| `test_qk_norm_rope` *(batched)* | `max_abs_err=0.000941` | PASS |
+| `test_gemv_half2` *(4-warp `half2`)* | `max_abs_err=0.000119` | PASS |
+| `test_w4a16_qdq` *(group_size=32)* | `weight_cos=0.995331` | PASS |
+| `test_gemv_w4a16` *(fused INT4)* | `max_abs_err=0.000115` | PASS |
+| `test_gqa_prefill` *(causal GQA)* | `max_abs_err=0.000213` | PASS |
+| `test_swiglu` | `max_abs_err=0.003311` | PASS |
 | `test_argmax` | exact (`got=1059, exp=1059`) | PASS |
 <!-- BENCHMARKS_END -->
 
@@ -102,11 +107,14 @@ cmake --build build -j$(nproc)
 # Run numerical parity CUDA kernel unit tests
 ctest --test-dir build --output-on-failure
 
-# Run standalone zero-Python inference on Qwen3 safetensors
-./build/flashqwen --model-dir /path/to/qwen3-1.7b-codereason --max-new-tokens 64
+# Run standalone zero-Python inference on Qwen3 safetensors (FP16: 60.7 tok/s, 64/64 parity)
+./build/flashqwen --model-dir /path/to/qwen3-1.7b-codereason --quant fp16 --max-new-tokens 64
 
-# Compare custom half2 warp-GEMV against cuBLAS GemmEx FP16
-./build/flashqwen --model-dir /path/to/qwen3-1.7b-codereason --max-new-tokens 64 --use-cublas
+# Run fused W4A16 INT4 dequant-GEMV (127.8 tok/s = 6.08x PyTorch FP16, 1.93 GB VRAM!)
+./build/flashqwen --model-dir /path/to/qwen3-1.7b-codereason --quant w4a16 --max-new-tokens 64
+
+# Compare custom 4-warp half2 GEMV against cuBLAS GemmEx FP16
+./build/flashqwen --model-dir /path/to/qwen3-1.7b-codereason --quant fp16 --use-cublas --max-new-tokens 64
 ```
 
 ## Reproduce Cloud Benchmark & Parity Check (Colab T4)
@@ -142,7 +150,8 @@ flashqwen-cuda/
 ## Limitations & Roadmap
 
 - Current release targets **single-stream FP16 greedy decode** (`M=1`) with exact `Qwen3` safetensors parity.
-- **Planned:** `INT4` / `Q4_K` dequant-fused GEMV kernels (to cut HBM traffic ~3.5× toward `120+ tok/s` on T4), CUDA Graph capture for decode, multi-arch Linux release binaries, and restoring v1.0's 4-warp `half2` launch heuristic on `sm_75`.
+- **Implemented in `v1.2.0`:** Fused `W4A16` INT4 dequant-GEMV (`group_size=32`, `4.5 bpw`, **`127.84 tok/s`**, **`1.93 GB` VRAM**, **`6.08×` PyTorch FP16**), batched `cublasGemmEx` prefill (`21–49 ms` TTFT), and 4-warp `half2` FP16 decode (`60.7 tok/s`, `64/64` exact parity).
+- **Planned (`v1.3`):** Coalesced 128-bit `uint4` packed-weight Marlin-style `W4A16` GEMV (closing `123.7 GB/s` → `~220+ GB/s` for **`~200+ tok/s`** on T4!), `AWQ`/`GPTQ` pre-quantized scales, CUDA Graph capture for decode, pure C++ BPE tokenizer, and precompiled Linux release binaries.
 
 ## More Models & Projects by `cosmichackerx`
 
