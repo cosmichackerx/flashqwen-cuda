@@ -16,6 +16,7 @@ extern "C" EngineHandle* fq_create(const char* config_path, const char* safetens
 extern "C" void fq_destroy(EngineHandle* h);
 extern "C" double fq_load_ms(EngineHandle* h);
 extern "C" int64_t fq_decode_weight_bytes(EngineHandle* h);
+extern "C" void fq_forward_prefill(EngineHandle* h, const int* token_ids, int n_tokens, int start_pos);
 extern "C" void fq_forward_token(EngineHandle* h, int token_id, int pos, int use_cublas);
 extern "C" int fq_greedy_next(EngineHandle* h);
 extern "C" void fq_copy_logits_f32(EngineHandle* h, float* dst);
@@ -38,6 +39,7 @@ int main(int argc, char** argv) {
     int max_new_tokens = 64;
     int max_seq_len = 512;
     bool use_cublas = false;
+    bool seq_prefill = false;
     std::string dump_logits_path;
     std::string json_out_path;
 
@@ -48,10 +50,11 @@ int main(int argc, char** argv) {
         else if (a == "--max-new-tokens" && i + 1 < argc) max_new_tokens = std::stoi(argv[++i]);
         else if (a == "--max-seq-len" && i + 1 < argc) max_seq_len = std::stoi(argv[++i]);
         else if (a == "--use-cublas") use_cublas = true;
+        else if (a == "--seq-prefill") seq_prefill = true;
         else if (a == "--dump-logits" && i + 1 < argc) dump_logits_path = argv[++i];
         else if (a == "--json-out" && i + 1 < argc) json_out_path = argv[++i];
         else if (a == "--help") {
-            std::printf("Usage: flashqwen --model-dir DIR [--prompt-ids 1,2,3] [--max-new-tokens 64] [--max-seq-len 512] [--use-cublas] [--dump-logits PATH] [--json-out PATH]\n");
+            std::printf("Usage: flashqwen --model-dir DIR [--prompt-ids 1,2,3] [--max-new-tokens 64] [--max-seq-len 512] [--use-cublas] [--seq-prefill] [--dump-logits PATH] [--json-out PATH]\n");
             return 0;
         }
     }
@@ -84,11 +87,22 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
     const double vram_used_mb = static_cast<double>(total_b - free_b) / (1024.0 * 1024.0);
 
+    // One tiny warmup forward pass for fair TTFT (cuBLAS lazy workspace init)
+    if (!seq_prefill && prompt_ids.size() > 1) {
+        flashqwen::fq_forward_prefill(eng, prompt_ids.data(), static_cast<int>(prompt_ids.size()), 0);
+        flashqwen::fq_sync(eng);
+    }
+
     // Prefill prompt tokens (measure TTFT up to first generated token!)
     auto t_prefill_0 = std::chrono::steady_clock::now();
     int pos = 0;
-    for (size_t i = 0; i < prompt_ids.size(); ++i) {
-        flashqwen::fq_forward_token(eng, prompt_ids[i], pos++, use_cublas ? 1 : 0);
+    if (!seq_prefill && prompt_ids.size() > 1) {
+        flashqwen::fq_forward_prefill(eng, prompt_ids.data(), static_cast<int>(prompt_ids.size()), 0);
+        pos = static_cast<int>(prompt_ids.size());
+    } else {
+        for (size_t i = 0; i < prompt_ids.size(); ++i) {
+            flashqwen::fq_forward_token(eng, prompt_ids[i], pos++, use_cublas ? 1 : 0);
+        }
     }
     if (!dump_logits_path.empty()) {
         std::vector<float> logits(cfg.vocab_size);
@@ -117,21 +131,21 @@ int main(int argc, char** argv) {
     const double achieved_gb_s = (tok_per_s * static_cast<double>(weight_bytes)) / 1e9;
 
     std::printf("GPU: %s (sm_%d%d)\n", prop.name, prop.major, prop.minor);
-    std::printf("Backend: %s | Load: %.1f ms | VRAM used: %.1f MB\n",
-                use_cublas ? "cuBLAS GemmEx FP16" : "Custom half2 warp-GEMV FP16", load_ms, vram_used_mb);
+    std::printf("Backend: %s | Prefill: %s | Load: %.1f ms | VRAM: %.1f MB\n",
+                use_cublas ? "cuBLAS GemmEx FP16" : "Custom vec8/float4 warp-GEMV FP16",
+                seq_prefill ? "sequential" : "batched cuBLAS",
+                load_ms, vram_used_mb);
     std::printf("Prompt tokens: %zu | TTFT: %.2f ms\n", prompt_ids.size(), ttft_ms);
     std::printf("Decoded tokens: %d | Decode time: %.2f ms | Throughput: %.2f tok/s | Effective BW: %.1f GB/s\n",
                 n_dec_steps, decode_ms, tok_per_s, achieved_gb_s);
-    std::printf("Generated IDs:");
-    for (int id : generated) std::printf(" %d", id);
-    std::printf("\n");
 
     if (!json_out_path.empty()) {
         std::ofstream ofs(json_out_path);
         ofs << "{\n"
             << "  \"gpu\": \"" << prop.name << "\",\n"
             << "  \"sm\": \"sm_" << prop.major << prop.minor << "\",\n"
-            << "  \"backend\": \"" << (use_cublas ? "cublas_fp16" : "custom_warp_gemv_fp16") << "\",\n"
+            << "  \"backend\": \"" << (use_cublas ? "cublas_fp16" : "custom_vec8_warp_gemv_fp16") << "\",\n"
+            << "  \"prefill\": \"" << (seq_prefill ? "sequential" : "batched_cublas") << "\",\n"
             << "  \"load_ms\": " << load_ms << ",\n"
             << "  \"vram_used_mb\": " << vram_used_mb << ",\n"
             << "  \"prompt_tokens\": " << prompt_ids.size() << ",\n"
